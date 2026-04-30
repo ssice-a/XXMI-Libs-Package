@@ -178,10 +178,13 @@ match = ps, old_t18_hash, ResourceT18
   游戏设置 `vs-t20` 不产生任何 fast path 状态记录。
 - `match = stage, hash, Resource` 是有序 command-list 命令，按 ini 中的出现顺序执行。
   它可以和显式槽位绑定、`drawindexed = auto` / `draw = from_caller` 混写。
-- 静态 `match` 比较的是当前槽位底层 resource 的
+- 静态 `match` 首次解析某个游戏原生槽位时，读取该槽位底层 resource 的
   `G->mResources[resource].hash`，对应 frame analysis 日志里的
   `view=... resource=... hash=...`，不是 `ppShaderResourceViews` 地址，
   也不是 `deduped` 文件名 hash。
+- 槽位被 fast `match` 替换成 mod 资源后，源码层必须保留该槽位的
+  `logical_hash`。后续 draw 如果继承了这个已替换槽位，仍按原游戏资源 hash
+  做匹配，而不是按 mod 资源重新算 hash。这是无自动恢复策略成立的前提。
 - `stage` 必须显式写 `vb`、`vs` 或 `ps`，用于选择全局 match 槽位范围和实际绑定 API。
 - 命中 draw 后，有这个 hash 就把 replacement 绑定到该 hash 当前实际所在槽位。
 - 没有这个 hash 就跳过该条 `match`，不让整个 override 失败。
@@ -260,6 +263,9 @@ currentPSSRV[slot]
 vbSlotHash[slot]
 vsSlotHash[slot]
 psSlotHash[slot]
+vbLogicalHash[slot]
+vsLogicalHash[slot]
+psLogicalHash[slot]
 vbDirtyMask
 vsDirtyMask
 psDirtyMask
@@ -286,8 +292,12 @@ if (newSrv != currentVSSRV[slot]) {
 3. VS/PS SRV 槽在目标 draw 命中后才对当前 view 调一次 `GetResource()`，得到底层 resource pointer。
 4. 先执行 dynamic phase：用底层 resource pointer 查询该 stage 所有 `dynamic` 资源池映射。
 5. dynamic 命中后更新对应 `entry.slotMask |= bit(slot)`，该槽位结束。
-6. dynamic 未命中时才进入 static phase：用 resource 指针读取 `G->mResources[resource].hash`。
-7. 用 hash 查询该 stage 的静态 match 表；命中后更新 `entry.slotMask |= bit(slot)`，未命中则跳过。
+6. dynamic 未命中时才进入 static phase：优先使用槽位缓存的 `logical_hash`；如果没有，
+   才用 resource 指针读取 `G->mResources[resource].hash`，并把它记录为该槽位的
+   `logical_hash`。
+7. 用 `logical_hash` 查询该 stage 的静态 match 表；命中后更新 `entry.slotMask |= bit(slot)`，
+   未命中则跳过。fast `match` 绑定 mod 资源时只改真实绑定，不清掉 `logical_hash`。
+   只有游戏原生 `Set*` 重新绑定该槽位时，`logical_hash` 才失效并等待下一次懒解析。
 
 之后执行绑定时只看每个 match entry 的 `slotMask`。这意味着非目标 draw 不查表。
 静态 hash 规则只在槽位 dirty 时重新解析；动态规则还要额外监听对应 DynamicBuffer
@@ -340,6 +350,9 @@ fast `TextureOverride` 源码层不自动保存/恢复被 `match` 或显式绑�
 因此：
 
 - `match = ps, hash, ResourceX` 命中后，槽位保持为 `ResourceX`，直到游戏或 ini 后续改写它。
+- fast path 会为被 `match` 改写的 VB/VS/PS 槽位保留逻辑原始 hash。也就是说，
+  即使槽位当前真实资源已经是 `ResourceX`，后续命中的 fast `TextureOverride`
+  仍可用原游戏 hash 再次找到该槽位，直到游戏原生 `Set*` 调用重新绑定该槽位并刷新逻辑 hash。
 - 若只想跳过原 draw，应使用 `handling = skip`。
 - 若需要临时 null 或临时替换，ini 必须显式保存并恢复对应槽位。
 - CustomShader 的 SRV/UAV 冲突保护仍可以在内部临时 null 并恢复，因为这是 D3D11

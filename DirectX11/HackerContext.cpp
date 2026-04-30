@@ -735,10 +735,11 @@ void FastTextureMatchOperation::run(CommandListState *state)
 	state->mHackerContext->ApplyFastTextureMatchCommand(stage, hash, &operation, state, ini_line.c_str());
 }
 
-void HackerContext::SyncFastTextureTrackedBinding(ResourceCopyTarget *dst)
+void HackerContext::SyncFastTextureTrackedBinding(ResourceCopyTarget *dst, uint32_t logical_hash)
 {
 	ID3D11Buffer *buffer = NULL;
 	ID3D11ShaderResourceView *srv = NULL;
+	FastShaderResourceBinding *srv_binding = NULL;
 	UINT stride = 0;
 	UINT offset = 0;
 
@@ -752,6 +753,8 @@ void HackerContext::SyncFastTextureTrackedBinding(ResourceCopyTarget *dst)
 		mCurrentVertexBuffersBindings[dst->slot].offset = offset;
 		mCurrentVertexBuffersBindings[dst->slot].hash = 0;
 		mCurrentVertexBuffersBindings[dst->slot].hash_valid = false;
+		mCurrentVertexBuffersBindings[dst->slot].logical_hash = logical_hash;
+		mCurrentVertexBuffersBindings[dst->slot].logical_hash_valid = !!logical_hash;
 		if (buffer)
 			buffer->Release();
 		break;
@@ -761,30 +764,37 @@ void HackerContext::SyncFastTextureTrackedBinding(ResourceCopyTarget *dst)
 		switch (dst->shader_type) {
 		case L'v':
 			mOrigContext1->VSGetShaderResources(dst->slot, 1, &srv);
-			TrackFastShaderResources(mFastCurrentVSSRV, dst->slot, 1, &srv);
-			if (srv)
-				srv->Release();
+			srv_binding = &mFastCurrentVSSRV[dst->slot];
 			break;
 		case L'p':
 			mOrigContext1->PSGetShaderResources(dst->slot, 1, &srv);
-			TrackFastShaderResources(mFastCurrentPSSRV, dst->slot, 1, &srv);
-			if (srv)
-				srv->Release();
+			srv_binding = &mFastCurrentPSSRV[dst->slot];
 			break;
 		default:
 			break;
 		}
+		if (srv_binding) {
+			srv_binding->view = srv;
+			srv_binding->resource = NULL;
+			srv_binding->hash = 0;
+			srv_binding->hash_valid = false;
+			srv_binding->logical_hash = logical_hash;
+			srv_binding->logical_hash_valid = !!logical_hash;
+		}
+		if (srv)
+			srv->Release();
 		break;
 	default:
 		break;
 	}
 }
 
-void HackerContext::RunFastTextureResourceCopy(ResourceCopyOperation *operation, ResourceCopyTarget *dst, CommandListState *state)
+void HackerContext::RunFastTextureResourceCopy(ResourceCopyOperation *operation, ResourceCopyTarget *dst,
+		CommandListState *state, uint32_t logical_hash)
 {
 	operation->dst = *dst;
 	operation->run(state);
-	SyncFastTextureTrackedBinding(dst);
+	SyncFastTextureTrackedBinding(dst, logical_hash);
 }
 
 bool HackerContext::GetFastVertexBufferHash(VertexBufferBinding *binding, uint32_t *hash)
@@ -826,6 +836,36 @@ bool HackerContext::GetFastShaderResourceHash(FastShaderResourceBinding *binding
 	return !!*hash;
 }
 
+bool HackerContext::GetFastVertexBufferLogicalHash(VertexBufferBinding *binding, uint32_t *hash)
+{
+	if (binding->logical_hash_valid) {
+		*hash = binding->logical_hash;
+		return !!*hash;
+	}
+
+	if (!GetFastVertexBufferHash(binding, hash))
+		return false;
+
+	binding->logical_hash = *hash;
+	binding->logical_hash_valid = true;
+	return !!*hash;
+}
+
+bool HackerContext::GetFastShaderResourceLogicalHash(FastShaderResourceBinding *binding, uint32_t *hash)
+{
+	if (binding->logical_hash_valid) {
+		*hash = binding->logical_hash;
+		return !!*hash;
+	}
+
+	if (!GetFastShaderResourceHash(binding, hash))
+		return false;
+
+	binding->logical_hash = *hash;
+	binding->logical_hash_valid = true;
+	return !!*hash;
+}
+
 void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, uint32_t match_hash,
 		ResourceCopyOperation *operation, CommandListState *state, const wchar_t *ini_line)
 {
@@ -857,7 +897,7 @@ void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, uint32_t match_h
 				continue;
 			if (!snapshot[slot].valid) {
 				snapshot[slot].hash = 0;
-				GetFastVertexBufferHash(&mCurrentVertexBuffersBindings[slot], &snapshot[slot].hash);
+				GetFastVertexBufferLogicalHash(&mCurrentVertexBuffersBindings[slot], &snapshot[slot].hash);
 				snapshot[slot].valid = true;
 			}
 		} else {
@@ -866,9 +906,9 @@ void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, uint32_t match_h
 			if (!snapshot[slot].valid) {
 				snapshot[slot].hash = 0;
 				if (stage == L'v')
-					GetFastShaderResourceHash(&mFastCurrentVSSRV[slot], &snapshot[slot].hash);
+					GetFastShaderResourceLogicalHash(&mFastCurrentVSSRV[slot], &snapshot[slot].hash);
 				else
-					GetFastShaderResourceHash(&mFastCurrentPSSRV[slot], &snapshot[slot].hash);
+					GetFastShaderResourceLogicalHash(&mFastCurrentPSSRV[slot], &snapshot[slot].hash);
 				snapshot[slot].valid = true;
 			}
 		}
@@ -885,7 +925,7 @@ void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, uint32_t match_h
 			dst.shader_type = stage;
 		}
 		dst.slot = slot;
-		RunFastTextureResourceCopy(operation, &dst, state);
+		RunFastTextureResourceCopy(operation, &dst, state, hash);
 
 		if (G->analyse_frame && operation->src.custom_resource) {
 			if (stage == L'b')
@@ -908,6 +948,8 @@ void HackerContext::TrackFastShaderResources(FastShaderResourceBinding *current_
 		current_srvs[StartSlot + i].resource = NULL;
 		current_srvs[StartSlot + i].hash = 0;
 		current_srvs[StartSlot + i].hash_valid = false;
+		current_srvs[StartSlot + i].logical_hash = 0;
+		current_srvs[StartSlot + i].logical_hash_valid = false;
 	}
 }
 
@@ -2130,12 +2172,16 @@ STDMETHODIMP_(void) HackerContext::IASetVertexBuffers(THIS_
 				mCurrentVertexBuffersBindings[i].stride = pStrides ? pStrides[idx] : 0;
 				mCurrentVertexBuffersBindings[i].hash = 0;
 				mCurrentVertexBuffersBindings[i].hash_valid = false;
+				mCurrentVertexBuffersBindings[i].logical_hash = 0;
+				mCurrentVertexBuffersBindings[i].logical_hash_valid = false;
 			} else {
 				mCurrentVertexBuffersBindings[i].buffer = NULL;
 				mCurrentVertexBuffersBindings[i].offset = 0;
 				mCurrentVertexBuffersBindings[i].stride = 0;
 				mCurrentVertexBuffersBindings[i].hash = 0;
 				mCurrentVertexBuffersBindings[i].hash_valid = false;
+				mCurrentVertexBuffersBindings[i].logical_hash = 0;
+				mCurrentVertexBuffersBindings[i].logical_hash_valid = false;
 			}
 		 }
 	 }

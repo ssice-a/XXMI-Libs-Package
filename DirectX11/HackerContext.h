@@ -140,7 +140,9 @@ private:
 		UINT offset;
 		UINT stride;
 		uint32_t hash;
+		uint32_t logical_hash;
 		bool hash_valid;
+		bool logical_hash_valid;
 	} mCurrentVertexBuffersBindings[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
 	struct IndexBufferBinding {
 		ID3D11Buffer* buffer;
@@ -152,7 +154,9 @@ private:
 		ID3D11ShaderResourceView *view;
 		ID3D11Resource *resource;
 		uint32_t hash;
+		uint32_t logical_hash;
 		bool hash_valid;
+		bool logical_hash_valid;
 	} mFastCurrentVSSRV[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT],
 		mFastCurrentPSSRV[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT],
 		mCollectorCurrentCSSRV[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
@@ -180,11 +184,14 @@ private:
 	void AfterDraw(DrawContext &data);
 	void ProcessFastTextureOverridesBeforeDraw(DrawContext &data);
 	void RunCommandListWithIBThis(CommandList *command_list, DrawCallInfo *call_info, bool post);
-	void RunFastTextureResourceCopy(ResourceCopyOperation *operation, ResourceCopyTarget *dst, CommandListState *state);
-	void SyncFastTextureTrackedBinding(ResourceCopyTarget *dst);
+	void RunFastTextureResourceCopy(ResourceCopyOperation *operation, ResourceCopyTarget *dst,
+			CommandListState *state, uint32_t logical_hash);
+	void SyncFastTextureTrackedBinding(ResourceCopyTarget *dst, uint32_t logical_hash);
 	void TrackFastShaderResources(FastShaderResourceBinding *current_srvs, UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews);
 	bool GetFastShaderResourceHash(FastShaderResourceBinding *binding, uint32_t *hash);
 	bool GetFastVertexBufferHash(VertexBufferBinding *binding, uint32_t *hash);
+	bool GetFastShaderResourceLogicalHash(FastShaderResourceBinding *binding, uint32_t *hash);
+	bool GetFastVertexBufferLogicalHash(VertexBufferBinding *binding, uint32_t *hash);
 	void TrackCollectorCSShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews);
 	void TrackCollectorCSUnorderedAccessViews(UINT StartSlot, UINT NumUAVs, ID3D11UnorderedAccessView *const *ppUnorderedAccessViews);
 	void TrackCollectorCSConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers);
