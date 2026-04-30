@@ -54,6 +54,27 @@ hash = ...
 checktextureoverride = ib
 ```
 
+## 当前实现状态
+
+截至 2026-04-30，已经完成并通过游戏内帧分析验证的范围是：
+
+- `TextureOverride` 可以在 `DrawIndexed` 入口直接命中，不再需要
+  `ShaderOverride + checktextureoverride = ib`。
+- fast table 使用 `match_index_count -> match_first_index -> candidates`，无候选 draw
+  近似零成本退出；只有候选 draw 才读取当前 IB hash。
+- `TextureOverride hash` 在这条快路径中表示当前绑定 IB 的完整 resource hash，
+  第一阶段不使用 region hash。
+- `[FastTextureOverride]` 的 `match_vb_slots` / `match_vs_slots` /
+  `match_ps_slots` 已作为全局槽位扫描范围。
+- `match = stage, hash, Resource` 已实现为有序 command-list 命令，
+  可在同一个 override 里与 `drawindexed = auto` / `draw = from_caller`
+  交替出现。
+- 当前已实现的是静态 resource hash 匹配；`dynamic`、`Collector`、
+  `DynamicBuffer`、BoneAtlas 和 fast action stream 仍属于后续阶段。
+- 源码不自动恢复 `match` 改写过的槽位。需要恢复时由 ini 显式写
+  store/restore command list；这样避免额外热路径开销，也让 frame analysis
+  能看到真实替换后的槽位状态。
+
 ## checktextureoverride 的作用
 
 `checktextureoverride` 是原版 3Dmigoto 的通用桥接命令。它不是 match 语句，
@@ -154,7 +175,9 @@ match = ps, old_t18_hash, ResourceT18
 - `match_*_slots` 放在全局 ini，必须显式配置，并且支持不连续槽位。
 - 只追踪 match mask 覆盖的 VB 槽与 VS/PS SRV 槽；例如只关心 `vs-t3..t8` 时，
   游戏设置 `vs-t20` 不产生任何 fast path 状态记录。
-- `match = stage, hash, Resource` 比较的是当前槽位底层 resource 的
+- `match = stage, hash, Resource` 是有序 command-list 命令，按 ini 中的出现顺序执行。
+  它可以和显式槽位绑定、`drawindexed = auto` / `draw = from_caller` 混写。
+- 静态 `match` 比较的是当前槽位底层 resource 的
   `G->mResources[resource].hash`，对应 frame analysis 日志里的
   `view=... resource=... hash=...`，不是 `ppShaderResourceViews` 地址，
   也不是 `deduped` 文件名 hash。
@@ -163,11 +186,24 @@ match = ps, old_t18_hash, ResourceT18
 - 没有这个 hash 就跳过该条 `match`，不让整个 override 失败。
 - 同一个 hash 出现在多个 match 槽时，第一版全部绑定同一个 replacement。
   如果未来发现同 hash 多语义冲突，该 hash 不应作为智能绑定键。
+- 同一个 command list 执行期间，`match` 使用本次执行开始时的原始槽位 hash 快照。
+  因此下面这种写法是合法需求：第一次 `match` 改了槽位后，第二次 `match`
+  仍然能按原始 hash 找到同一个原始槽位：
+
+```ini
+match = ps, f0840cef, ResourceBodyA
+drawindexed = auto
+match = ps, f0840cef, ResourceBodyB
+drawindexed = auto
+```
+
+- 不同 `TextureOverride`、pre/post command list 之间不共享这份快照。
+  若多次替换必须基于同一组原始槽位，应写在同一个 command list 执行链里。
 - 同一个槽位先进入 dynamic phase，再进入 static phase。dynamic 命中后该槽位结束，
   不再进入 static hash 检索。
 - `match` 语法负责声明该规则属于 `dynamic` 还是 `hash`，不靠 ini 书写顺序决定优先级。
 
-动态蒙皮输出也必须显式写成 `match`，但不填写 hash：
+动态蒙皮输出是后续阶段目标，也必须显式写成 `match`，但不填写 hash：
 
 ```ini
 match = vb, dynamic, ResourceBoheOutPosition
@@ -211,6 +247,10 @@ match = vs, old_static_hash, ResourceA ; smart bind, binds whichever matched VS 
 
 为避免在每个 draw 或每次 `VSSetShaderResources` 上调用 `GetResource()`，
 fast path 维护当前槽位状态缓存：
+
+当前静态 `match` 阶段已经采用懒解析：Set hook 只记录指针并使 hash 失效；
+命中 draw 且 command list 实际执行到 `match` 行时，才解析需要的槽位。
+下面的 dynamic phase、map version 和 slotMask 是后续动态资源阶段的完整目标。
 
 ```text
 currentVB[slot]
@@ -284,21 +324,25 @@ starts =
 每条 `match` 规则的 `slotMask` 做普通存在性绑定。深度 pass 没有 `t8` 时，
 `Outline` 的 `slotMask` 为 0，直接跳过。
 
-## 状态保存与恢复
+## 槽位恢复策略
 
-fast override 必须在退出时恢复自己改过的 D3D11 状态，避免污染后续游戏 draw。
-但不能保存完整 pipeline，也不能保存全部 128 个槽位。
+fast `TextureOverride` 源码层不自动保存/恢复被 `match` 或显式绑定改写的槽位。
+恢复交给 ini 作者显式处理，例如在 override 前后调用自己的 store/restore command list。
 
-规则固定为：
+固定原因：
 
-- 只在某个槽第一次被本次 override 改写前保存原始值。
-- 同一个槽中途改写多次，只保存一次，退出只恢复一次。
-- 只恢复实际改过的槽。
-- 连续槽位按 stage 合并批量恢复。
-- `handling = skip` / `skip_original = true` 不受影响。
-- `vs-t* = null` / `ps-t* = null` 支持作为临时显式绑定，默认退出恢复。
-- 不支持第一版 fast path 中的 persistent null 语义；若只是想跳过原 draw，应使用
-  `handling = skip`。
+- 自动保存/恢复会在命中路径增加额外 `Get*`、`AddRef/Release` 与批量恢复调用，不符合性能优先级。
+- 自动恢复会让 frame analysis dump 看到恢复后的游戏原槽位，掩盖实际替换结果，调试更困难。
+- `match` 本质是一次有序槽位绑定命令，和 `ps-t7 = ResourceX` 一样，是否恢复应由 action
+  stream/ini 语义决定，而不是由底层偷偷回滚。
+
+因此：
+
+- `match = ps, hash, ResourceX` 命中后，槽位保持为 `ResourceX`，直到游戏或 ini 后续改写它。
+- 若只想跳过原 draw，应使用 `handling = skip`。
+- 若需要临时 null 或临时替换，ini 必须显式保存并恢复对应槽位。
+- CustomShader 的 SRV/UAV 冲突保护仍可以在内部临时 null 并恢复，因为这是 D3D11
+  正确性保护，不是 TextureOverride 槽位语义恢复。
 
 ## CustomShader 读写冲突
 
@@ -318,7 +362,13 @@ action stream 顺序执行；customshader 之后的显式绑定可以继续覆�
 
 ## Fast Action Stream
 
-fast path 不运行原版通用 CommandList 解释器。ini 加载阶段只接受白名单语法，并将
+Fast Action Stream 是后续性能阶段，不是当前已实现状态。
+
+当前阶段为了复用和验证，仍然使用现有 CommandList 解释器执行命中的
+`TextureOverride` command list，并只把 `match = stage, hash, Resource`
+扩展成一个有序 command-list 操作。
+
+后续极限性能版本才考虑在 ini 加载阶段只接受白名单语法，并将
 TextureOverride、CommandList、CustomShader 展开/编译成顺序 action stream：
 
 ```text
@@ -332,19 +382,21 @@ OP_DRAW_INDEXED
 OP_RESTORE_TOUCHED_STATE
 ```
 
-`run = CommandList_X` 在加载时展开进父 action stream。`run = CustomShader_X`
+届时 `run = CommandList_X` 在加载时展开进父 action stream，`run = CustomShader_X`
 编译成固定的 bind/dispatch/copy/restore op block。运行时只顺序执行 op 数组，
 不查字符串，不递归解释，不回退旧解释器。
 
 ## 实现要求
 
 1. ini 解析阶段，把符合条件的 `TextureOverride` 编译进 fast table。
-2. fast table 以精确 `match_index_count` 为第一层 key。
+2. fast table 以精确 `match_index_count` 为第一层 key，并以内层 `match_first_index`
+   继续缩小候选。
 3. `DrawIndexed` 进入时，先按 `IndexCount` 查询候选；无候选直接返回。
 4. 有候选时，再比较 `match_first_index` 等 draw context 条件。
 5. draw context 命中后，再读取当前 IB hash 并比较 `hash`。
-6. 命中后解析 dirty match slots，更新 match 规则到 slot mask 的绑定缓存。
-7. 命中后执行预编译 fast action stream，不执行通用 CommandList 解释器。
+6. 当前静态阶段，`match` 在 command list 执行到该行时才解析对应 stage 的槽位快照，
+   并立即绑定命中的 replacement。
+7. 当前阶段继续复用现有 CommandList 解释器；预编译 fast action stream 是后续优化目标。
 8. 该路径不执行 `checktextureoverride` 命令，也不要求 ShaderOverride 作为入口。
 
 ## 新增实现边界
@@ -367,61 +419,68 @@ OP_RESTORE_TOUCHED_STATE
 这些新语义不能回退到普通 CommandList 解释器，也不能通过
 `ShaderOverride + checktextureoverride` 兼容实现。
 
-## 开发计划
+## 开发计划与状态
 
-1. Fast draw gate
-   - 在 ini 加载阶段建立 `match_index_count -> candidates` fast table。
+1. Fast draw gate（已完成）
+   - 在 ini 加载阶段建立 `match_index_count -> match_first_index -> candidates` fast table。
    - 在 `DrawIndexed` 中按 `IndexCount`、`match_first_index`、IB hash 过滤。
-   - 命中后先只支持 `handling = skip` 与原 draw pass-through，确认入口成本。
+   - 支持 `handling = skip`、原 draw pass-through、pre command list 与 post command list。
+   - 保留旧 `ShaderOverride + checktextureoverride = ib` 路径，但新 fast path 不依赖它。
 
-2. Match slot state cache
+2. Match slot state cache（已完成静态阶段）
    - 解析 `match_vb_slots` / `match_vs_slots` / `match_ps_slots`，支持不连续槽位列表。
    - Hook `IASetVertexBuffers` / `VSSetShaderResources` / `PSSetShaderResources`，只对 match slots 记录资源指针和 dirty bit。
    - 不在 Set hook 中调用 `GetResource()`。
 
-3. Match rule table
-   - 解析重复 `match = vb/vs/ps, hash|dynamic, Resource` 到预编译小表。
-   - draw 命中后对 dirty match slots 固定执行 dynamic phase，再执行 static phase。
+3. Static match command（已完成）
+   - 解析重复 `match = vb/vs/ps, hash, Resource` 为有序 CommandList 操作。
+   - 同一 command list 执行期间维护原始槽位 hash 快照，支持 `match/draw/match/draw`。
+   - 命中后立即绑定到当前实际槽位；不自动保存/恢复槽位。
+   - 同一 hash 出现在多个配置槽位时，当前策略是全部替换。
+
+4. Dynamic match rule（下一步）
+   - 解析 `match = vb/vs/ps, dynamic, Resource`。
+   - draw 命中后对槽位固定执行 dynamic phase，再执行 static hash phase。
    - dynamic phase 按 original resource pointer 查询 Collector 动态输出映射，命中后该槽位结束。
    - Collector 激活动态映射时递增 DynamicBuffer map version；version 变化时重新评估对应动态规则。
    - static phase 只在 dynamic 未命中时执行，按底层 resource hash 匹配。
    - 维护 `matchEntry.slotMask`，命中就绑定到实际槽位，没有就跳过。
 
-4. Fast action stream
+5. Fast action stream（后续极限性能阶段）
    - 将 fast TextureOverride 的白名单命令编译成 op 数组。
    - 支持显式槽位绑定、智能 hash 绑定、copy/reference、drawindexed、customshader dispatch。
    - `run = CommandList` 在加载期展开；不回退通用解释器。
 
-5. State restore and null
-   - 只保存本次 override 实际改过的槽位。
-   - 显式 `null` 作为临时绑定支持，退出默认恢复。
-   - 不支持 persistent null；跳过原 draw 使用 `handling = skip`。
+6. Explicit state restore helpers（可选后续）
+   - 源码不为 fast `TextureOverride` 自动恢复槽位。
+   - 若需要临时绑定，由 ini 使用显式 store/restore command list。
+   - 可优化现有 store/restore helpers 的成本，但不能把自动恢复放回热路径。
 
-6. CustomShader conflict guard
+7. CustomShader conflict guard
    - customshader op 执行前检查将要作为 UAV 写入的 resource。
    - 若同 resource 当前仍绑定在 matched/touched SRV 槽，临时 null，dispatch 后恢复。
 
-7. Batch binding optimization
+8. Batch binding optimization
    - 对连续槽位合并 `SetShaderResources` 调用。
    - 对常见整体错位布局使用 bit layout hint 生成批量绑定。
    - layout hint 未命中时仍按 `slotMask` 执行有就绑、无就跳过。
 
-8. Collector fast gate
+9. Collector fast gate
    - 解析 `Collector*` section 和 `match_cs_*_hash`。
    - Hook `CSSetShaderResources` / `CSSetUnorderedAccessViews`，只追踪 collector 规则需要的槽。
    - `Dispatch` 时只比较 cached slot hash、resource pointer 和 cb0 shadow。
 
-9. Collector build
+10. Collector build
    - `collect = write, ...` / `pre collect = write, ...` 只记录 group、key 与 `cs-t0` 指针。
    - 结束段 `post collect = build, ...` 才把当前 group 写入 BoneAtlas。
    - BoneAtlas 按 `cs-cb0[0]` key 从小到大连续布局。
 
-10. DynamicBuffer resources
+11. DynamicBuffer resources
    - 扩展 `[ResourceXXX] type = DynamicBuffer`，支持 `like`、`count` 和显式 desc override。
    - 在 collector post context 中将动态 Resource 名解析为当前分配的 pool slot。
    - collector context 外绑定 DynamicBuffer 时 warning + no-op。
 
-11. Dynamic output mapping
+12. Dynamic output mapping
    - post skin 成功写入动态输出后，再激活 original resource pointer 到动态输出的映射。
    - 映射每帧清空，动态输出池固定大小，清空和激活都递增 map version。
    - draw 智能绑定固定先查 dynamic match，再查 static hash match。
@@ -671,6 +730,34 @@ match_vs_slots = 3-8
 match_ps_slots = 0-2,5,7,8,18
 ```
 
+当前已可用的静态贴图替换最小写法：
+
+```ini
+[TextureOverride_TEST_YihuanVelocityBody_85b15a7f]
+hash = 83527398
+match_first_index = 29448
+match_index_count = 115740
+
+match = ps, f0840cef, ResourceTEST_YihuanVelocityBodyDDS
+drawindexed = auto
+
+[ResourceTEST_YihuanVelocityBodyDDS]
+filename = Mods\Body.dds
+```
+
+若同一命中 draw 中需要先换一张图 draw 一次，再换另一张图 draw 一次，应写在同一个
+command list 执行链内：
+
+```ini
+match = ps, f0840cef, ResourceBodyA
+drawindexed = auto
+match = ps, f0840cef, ResourceBodyB
+drawindexed = auto
+```
+
+这里第二条 `match` 仍然使用本次 command list 开始时的原始槽位快照，不会被第一条
+`match` 改写后的槽位状态干扰。
+
 动态资源仍使用普通 `[ResourceXXX]`，通过 `type = DynamicBuffer` 声明运行时资源池：
 
 ```ini
@@ -772,7 +859,8 @@ drawindexed = auto
 ## 性能原则
 
 - 不在每个 draw 上遍历全部 TextureOverride。
-- 不在每个 draw 上执行通用 CommandList 解释器。
+- 不在非候选 draw 上执行通用 CommandList 解释器；当前阶段只有 fast gate 命中后才复用它。
+  后续 fast action stream 再把命中路径也降成白名单 op 数组。
 - 不在每个 draw 上做 shader hash 判断作为主过滤。
 - 不为旧 `ShaderOverride + checktextureoverride` 写热路径兼容分支。
 - 无候选 `IndexCount` 的 draw 必须近似零成本退出。
