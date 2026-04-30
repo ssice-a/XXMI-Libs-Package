@@ -116,63 +116,93 @@ IB + draw 参数匹配能力。
 异环同一个 mesh 在 depth、gbuffer、motion、outline 等 pass 中会使用不同的
 VB/VS/PS 资源槽位布局。fast path 不应要求 ini 写死 `vs-t5` 永远是 UV、
 `vs-t7` 永远是 normal 或 `vb0` 永远是最终 position，而应允许 ini 声明需要
-观察的槽位范围，再由运行时按当前实际资源自动绑定。
+匹配的槽位范围，再由运行时按当前实际资源自动绑定。
 
-静态资源使用 hash 绑定表：
+全局 ini 显式声明参与智能匹配的槽位范围：
 
 ```ini
-watch_vb_slots = 0
-watch_vs_slots = 3-8
-watch_ps_slots = 0-2,5,7,8,18
+[FastTextureOverride]
+match_vb_slots = 0
+match_vs_slots = 3-8
+match_ps_slots = 0-2,5,7,8,18
+```
 
-bind_vs_hash = ad3c9baf, ResourceBoheTexcoord
-bind_vs_hash = 7fec12c0, ResourceBohePosition
-bind_vs_hash = a75086a0, ResourceBoheOutline
+每个 fast `TextureOverride` 用重复 `match` 规则声明“看到什么资源就替换成什么资源”：
 
-bind_ps_hash = old_nm_hash, ResourceNM
-bind_ps_hash = old_body_hash, ResourceBody
-bind_ps_hash = old_t8_hash, ResourceT8
-bind_ps_hash = old_t18_hash, ResourceT18
+```ini
+[TextureOverride_BoheBody]
+hash = ...
+match_index_count = ...
+match_first_index = ...
+
+match = vb, dynamic, ResourceBoheOutPosition
+match = vs, dynamic, ResourceBoheOutNormal
+match = ps, dynamic, ResourceBoheOutNormal
+
+match = vs, ad3c9baf, ResourceBoheTexcoord
+match = vs, 7fec12c0, ResourceBohePosition
+match = vs, a75086a0, ResourceBoheOutline
+
+match = ps, old_nm_hash, ResourceNM
+match = ps, old_body_hash, ResourceBody
+match = ps, old_t8_hash, ResourceT8
+match = ps, old_t18_hash, ResourceT18
 ```
 
 运行时语义固定为：
 
-- `watch_*_slots` 必须显式配置，并且支持不连续槽位。
-- 只追踪 watch mask 覆盖的 VB 槽与 VS/PS SRV 槽；例如只关心 `vs-t3..t8` 时，
+- `match_*_slots` 放在全局 ini，必须显式配置，并且支持不连续槽位。
+- 只追踪 match mask 覆盖的 VB 槽与 VS/PS SRV 槽；例如只关心 `vs-t3..t8` 时，
   游戏设置 `vs-t20` 不产生任何 fast path 状态记录。
-- `bind_*_hash` 比较的是当前槽位底层 resource 的
+- `match = stage, hash, Resource` 比较的是当前槽位底层 resource 的
   `G->mResources[resource].hash`，对应 frame analysis 日志里的
   `view=... resource=... hash=...`，不是 `ppShaderResourceViews` 地址，
   也不是 `deduped` 文件名 hash。
+- `stage` 必须显式写 `vb`、`vs` 或 `ps`，用于选择全局 match 槽位范围和实际绑定 API。
 - 命中 draw 后，有这个 hash 就把 replacement 绑定到该 hash 当前实际所在槽位。
-- 没有这个 hash 就跳过该条绑定，不让整个 override 失败。
-- 同一个 hash 出现在多个 watched 槽时，第一版全部绑定同一个 replacement。
+- 没有这个 hash 就跳过该条 `match`，不让整个 override 失败。
+- 同一个 hash 出现在多个 match 槽时，第一版全部绑定同一个 replacement。
   如果未来发现同 hash 多语义冲突，该 hash 不应作为智能绑定键。
+- 同一个槽位先进入 dynamic phase，再进入 static phase。dynamic 命中后该槽位结束，
+  不再进入 static hash 检索。
+- `match` 语法负责声明该规则属于 `dynamic` 还是 `hash`，不靠 ini 书写顺序决定优先级。
 
-动态蒙皮输出不使用 `bind_*_hash`。`Collector` 在 CS 阶段会建立
-original resource pointer 到动态输出 resource pointer 的映射：
+动态蒙皮输出也必须显式写成 `match`，但不填写 hash：
+
+```ini
+match = vb, dynamic, ResourceBoheOutPosition
+match = vs, dynamic, ResourceBoheOutNormal
+match = ps, dynamic, ResourceBoheOutNormal
+```
+
+这里的 `dynamic` 不是通配 hash。`Collector` 在 CS 阶段会建立 original resource pointer
+到动态输出 resource pointer 的映射：
 
 ```text
 original_u0 -> mod_u0
 original_u1 -> mod_u1
 ```
 
-draw 命中后先按 resource pointer 映射替换动态资源：
+draw 命中后，动态 `match` 只比较当前槽位底层 resource pointer 是否存在于对应
+DynamicBuffer 资源池的映射中：
 
 ```text
-watched vs/ps t slot resource == original_u0 -> bind mod_u0
-watched vb slot resource      == original_u1 -> bind mod_u1
+match = vs, dynamic, ResourceBoheOutNormal
+    current vs/ps t slot resource == original_u0 -> bind mod_u0
+
+match = vb, dynamic, ResourceBoheOutPosition
+    current vb slot resource == original_u1 -> bind mod_u1
 ```
 
-只有没有命中动态映射的槽，才继续进入静态 `bind_*_hash` 表。这个优先级必须固定，
-因为 `u0/u1` 的 hash 可能在不同 pose、主体、残影之间相同，只有 resource pointer
-才能区分当前 draw 应该绑定哪一份动态输出。
+动态 `match` 不需要也不应该填写 hash，因为 `u0/u1` 的 hash 可能在不同 pose、主体、
+残影和多人同屏之间相同。真正能区分当前 draw 应该绑定哪一份动态输出的是原游戏输出的
+resource pointer。
 
 显式槽位绑定和智能绑定并存，但语义不同：
 
 ```ini
 vs-t7 = ResourceA              ; explicit bind, always binds slot 7
-bind_vs_hash = old_static_hash, ResourceA ; smart bind, binds whichever watched VS slot currently has old_static_hash
+match = vs, old_static_hash, ResourceA ; smart bind, binds whichever matched VS slot currently has old_static_hash
 ```
 
 显式绑定按 action stream 顺序执行，不参与 hash 自动找槽，也不会被智能绑定规则改写。
@@ -198,7 +228,7 @@ psDirtyMask
 指针记录：
 
 ```cpp
-if ((setRangeMask & watchedVsMask) == 0)
+if ((setRangeMask & matchVsMask) == 0)
     pass_through();
 
 if (newSrv != currentVSSRV[slot]) {
@@ -208,18 +238,21 @@ if (newSrv != currentVSSRV[slot]) {
 ```
 
 这里不 `GetResource()`，不查 `G->mResources`，不计算 hash。只有目标
-`DrawIndexed` 命中后，才解析 dirty watched slots：
+`DrawIndexed` 命中后，才解析 dirty match slots：
 
-1. 对旧 slot 命中记录，从对应 bind entry 的 `slotMask` 中清掉该 slot。
-2. VB 槽直接使用当前 buffer pointer 查动态输出映射；命中则记录动态绑定。
+1. 对旧 slot 命中记录，从对应 match entry 的 `slotMask` 中清掉该 slot。
+2. VB 槽直接把当前 buffer pointer 当作底层 resource pointer 使用。
 3. VS/PS SRV 槽在目标 draw 命中后才对当前 view 调一次 `GetResource()`，得到底层 resource pointer。
-4. 先用底层 resource pointer 查动态输出映射；命中则记录动态绑定，不再进入 hash 表。
-5. 未命中动态映射时，再用 resource 指针查 `G->mResources[resource].hash`。
-6. 用预编译 hash 表找到对应 bind entry。
-7. 更新 `entry.slotMask |= bit(slot)`。
+4. 先执行 dynamic phase：用底层 resource pointer 查询该 stage 所有 `dynamic` 资源池映射。
+5. dynamic 命中后更新对应 `entry.slotMask |= bit(slot)`，该槽位结束。
+6. dynamic 未命中时才进入 static phase：用 resource 指针读取 `G->mResources[resource].hash`。
+7. 用 hash 查询该 stage 的静态 match 表；命中后更新 `entry.slotMask |= bit(slot)`，未命中则跳过。
 
-之后执行绑定时只看每个 bind entry 的 `slotMask`。这意味着非目标 draw 不查表，
-目标 draw 在槽位未变化时也不重新解析。
+之后执行绑定时只看每个 match entry 的 `slotMask`。这意味着非目标 draw 不查表。
+静态 hash 规则只在槽位 dirty 时重新解析；动态规则还要额外监听对应 DynamicBuffer
+映射表的 version。Collector 每次激活新的 original -> mod 映射时递增 version，
+目标 draw 发现 version 变化时，只重新评估受影响的动态 `match` 规则。VS/PS 槽位如果
+底层 resource pointer 已缓存，不重复 `GetResource()`；未缓存时才补一次。
 
 ## Bit Layout Hint
 
@@ -248,7 +281,7 @@ starts =
 
 如果 `starts` 非零，就能得到这组连续布局的实际起点，并把连续槽位合并成一次
 `VSSetShaderResources`。如果 layout hint 没命中，不丢弃 override，而是继续使用
-每条 `bind_*_hash` 的 `slotMask` 做普通存在性绑定。深度 pass 没有 `t8` 时，
+每条 `match` 规则的 `slotMask` 做普通存在性绑定。深度 pass 没有 `t8` 时，
 `Outline` 的 `slotMask` 为 0，直接跳过。
 
 ## 状态保存与恢复
@@ -274,7 +307,7 @@ customshader op 必须处理这类冲突：
 
 ```text
 if resource will be bound as CS UAV
-and the same resource is currently bound in watched/touched VS/PS/CS SRV slots
+and the same resource is currently bound in matched/touched VS/PS/CS SRV slots
 then temporarily bind those SRV slots to null
 dispatch
 restore those SRV slots
@@ -290,9 +323,8 @@ TextureOverride、CommandList、CustomShader 展开/编译成顺序 action strea
 
 ```text
 OP_SAVE_TOUCHED_STATE
-OP_RESOLVE_DIRTY_WATCHED_SLOTS
-OP_BIND_DYNAMIC_RESOURCE_MAP
-OP_BIND_SMART_HASH
+OP_RESOLVE_DIRTY_MATCH_SLOTS
+OP_APPLY_MATCH_RULES
 OP_BIND_EXPLICIT_SLOT
 OP_COPY_RESOURCE
 OP_RUN_CUSTOM_SHADER
@@ -311,7 +343,7 @@ OP_RESTORE_TOUCHED_STATE
 3. `DrawIndexed` 进入时，先按 `IndexCount` 查询候选；无候选直接返回。
 4. 有候选时，再比较 `match_first_index` 等 draw context 条件。
 5. draw context 命中后，再读取当前 IB hash 并比较 `hash`。
-6. 命中后解析 dirty watched slots，更新 hash 到 slot mask 的绑定缓存。
+6. 命中后解析 dirty match slots，更新 match 规则到 slot mask 的绑定缓存。
 7. 命中后执行预编译 fast action stream，不执行通用 CommandList 解释器。
 8. 该路径不执行 `checktextureoverride` 命令，也不要求 ShaderOverride 作为入口。
 
@@ -319,8 +351,8 @@ OP_RESTORE_TOUCHED_STATE
 
 以下能力不是当前 3Dmigoto 原版语法，必须作为异环 fast path 的新增白名单实现：
 
-- `watch_vb_slots` / `watch_vs_slots` / `watch_ps_slots`。
-- `bind_vs_hash` / `bind_ps_hash`。
+- `match_vb_slots` / `match_vs_slots` / `match_ps_slots`。
+- `match = vb/vs/ps, hash|dynamic, Resource`。
 - `Collector*` section。
 - `match_cs_t*_hash` / `match_cs_u*_hash`。
 - `cs-cb0[n]` 这种常量缓冲区 uint 索引读取。
@@ -329,6 +361,8 @@ OP_RESTORE_TOUCHED_STATE
 - `post collect = build, ...`。
 - `Collector*` section 内的 `pre run` / `post run` 白名单 action。
 - collector post context 中的动态资源池解析。
+- `Collector*` 需要在 ini section 层允许 command-list 风格的重复 key、`if/else/endif`
+  和无等号行，但不能交给原版 `ParseCommandList` 执行。
 
 这些新语义不能回退到普通 CommandList 解释器，也不能通过
 `ShaderOverride + checktextureoverride` 兼容实现。
@@ -340,17 +374,18 @@ OP_RESTORE_TOUCHED_STATE
    - 在 `DrawIndexed` 中按 `IndexCount`、`match_first_index`、IB hash 过滤。
    - 命中后先只支持 `handling = skip` 与原 draw pass-through，确认入口成本。
 
-2. Watched slot state cache
-   - 解析 `watch_vb_slots` / `watch_vs_slots` / `watch_ps_slots`，支持不连续槽位列表。
-   - Hook `IASetVertexBuffers` / `VSSetShaderResources` / `PSSetShaderResources`，只对 watched slots 记录资源指针和 dirty bit。
+2. Match slot state cache
+   - 解析 `match_vb_slots` / `match_vs_slots` / `match_ps_slots`，支持不连续槽位列表。
+   - Hook `IASetVertexBuffers` / `VSSetShaderResources` / `PSSetShaderResources`，只对 match slots 记录资源指针和 dirty bit。
    - 不在 Set hook 中调用 `GetResource()`。
 
-3. Dynamic map and smart bind table
-   - draw 命中后先按 original resource pointer 查询 Collector 动态输出映射。
-   - 动态映射命中的槽不再进入静态 hash 绑定表。
-   - 解析 `bind_vs_hash` / `bind_ps_hash` 到预编译小表。
-   - 目标 draw 命中后只解析 dirty watched slots。
-   - 维护 `bindEntry.slotMask`，有 hash 就绑定到实际槽位，没有就跳过。
+3. Match rule table
+   - 解析重复 `match = vb/vs/ps, hash|dynamic, Resource` 到预编译小表。
+   - draw 命中后对 dirty match slots 固定执行 dynamic phase，再执行 static phase。
+   - dynamic phase 按 original resource pointer 查询 Collector 动态输出映射，命中后该槽位结束。
+   - Collector 激活动态映射时递增 DynamicBuffer map version；version 变化时重新评估对应动态规则。
+   - static phase 只在 dynamic 未命中时执行，按底层 resource hash 匹配。
+   - 维护 `matchEntry.slotMask`，命中就绑定到实际槽位，没有就跳过。
 
 4. Fast action stream
    - 将 fast TextureOverride 的白名单命令编译成 op 数组。
@@ -364,7 +399,7 @@ OP_RESTORE_TOUCHED_STATE
 
 6. CustomShader conflict guard
    - customshader op 执行前检查将要作为 UAV 写入的 resource。
-   - 若同 resource 当前仍绑定在 watched/touched SRV 槽，临时 null，dispatch 后恢复。
+   - 若同 resource 当前仍绑定在 matched/touched SRV 槽，临时 null，dispatch 后恢复。
 
 7. Batch binding optimization
    - 对连续槽位合并 `SetShaderResources` 调用。
@@ -388,8 +423,8 @@ OP_RESTORE_TOUCHED_STATE
 
 11. Dynamic output mapping
    - post skin 成功写入动态输出后，再激活 original resource pointer 到动态输出的映射。
-   - 映射每帧清空，动态输出池固定大小。
-   - draw 智能绑定先查动态映射，再查静态 hash 表。
+   - 映射每帧清空，动态输出池固定大小，清空和激活都递增 map version。
+   - draw 智能绑定固定先查 dynamic match，再查 static hash match。
 
 ## Collector 骨骼收集与 Palette 蒙皮
 
@@ -495,6 +530,7 @@ collect = 功能, 参数...
 ```ini
 collect = write, cs-t0, cs-cb0[0]
 pre collect = write, cs-t0, cs-cb0[0]
+post collect = build, ResourceBoheBoneAtlas, cs-u0:ResourceBoheOutNormal, cs-u1:ResourceBoheOutPosition
 ```
 
 含义：
@@ -621,9 +657,103 @@ vs/ps t slot resource == original_u0 -> bind mod_u0
 - `original_u1 -> ResourceBoheOutPosition`，默认只替换 `vb*`。
 - 跨类型替换必须由 ini 显式允许。
 
-映射每帧清空。动态输出池固定大小，超出直接跳过本轮并记录 debug warning，不运行时无限创建资源。
+映射每帧清空，并递增 map version 让 draw 侧动态 `match` 失效重算。动态输出池固定大小，
+超出直接跳过本轮并记录 debug warning，不运行时无限创建资源。
 
-### 风险与校验
+## 期望 ini 写法
+
+全局只声明哪些槽位参与智能匹配，不在这里写具体替换资源：
+
+```ini
+[FastTextureOverride]
+match_vb_slots = 0
+match_vs_slots = 3-8
+match_ps_slots = 0-2,5,7,8,18
+```
+
+动态资源仍使用普通 `[ResourceXXX]`，通过 `type = DynamicBuffer` 声明运行时资源池：
+
+```ini
+[ResourceBoheBoneAtlas]
+type = Buffer
+; 具体 desc 按现有 Resource 语法声明
+
+[ResourceBoheOutNormal]
+type = DynamicBuffer
+like = cs-u0
+count = 16
+bind_flags = unordered_access shader_resource
+
+[ResourceBoheOutPosition]
+type = DynamicBuffer
+like = cs-u1
+count = 16
+bind_flags = unordered_access shader_resource vertex_buffer
+```
+
+Collector 负责 CS 阶段过滤、收集局部骨骼，并在结束段后构建 BoneAtlas 与动态输出上下文：
+
+```ini
+[CollectorYHPlayerBodyBones]
+match_cs_u0_hash = dc7f2baf
+match_cs_u1_hash = b1c65387
+match_cs_t1_hash = 9337f625
+match_cs_t2_hash = d0b09bfb
+match_cs_t3_hash = 7fec12c0
+
+pre collect = write, cs-t0, cs-cb0[0]
+
+if cs-cb0[0] == 50316 && cs-cb0[2] == 8666
+    post collect = build, ResourceBoheBoneAtlas, cs-u0:ResourceBoheOutNormal, cs-u1:ResourceBoheOutPosition
+    post run = CommandList_BoheSkinPost
+endif
+```
+
+后处理继续使用普通 CommandList 风格；动态 Resource 在 collector post context 内解析到本轮 pool slot：
+
+```ini
+[CommandList_BoheSkinPost]
+cs-t0 = ResourceBoheBoneAtlas
+cs-t1 = ResourceBoheBoneLookup
+cs-u0 = ResourceBohePalette
+run = CustomShaderBohePackPalette
+
+cs-t0 = ResourceBohePalette
+cs-t1 = ResourceBoheBlend
+cs-t2 = ResourceBoheNormalInput
+cs-t3 = ResourceBohePositionInput
+cs-u0 = ResourceBoheOutNormal
+cs-u1 = ResourceBoheOutPosition
+run = CustomShaderBoheBorrowF33
+```
+
+TextureOverride 只负责 draw 阶段：先由 `IndexCount / FirstIndex / IB hash` 命中，再按
+`match` 规则在当前实际槽位中替换资源。动态替换必须显式写 `match`，但不写 hash：
+
+```ini
+[TextureOverride_BoheBody]
+hash = ib_hash
+match_index_count = 8666
+match_first_index = 50316
+
+; dynamic phase: compare current slot resource pointer with Collector mapping
+match = vb, dynamic, ResourceBoheOutPosition
+match = vs, dynamic, ResourceBoheOutNormal
+match = ps, dynamic, ResourceBoheOutNormal
+
+; static phase: only runs when dynamic phase did not hit this slot
+match = vs, ad3c9baf, ResourceBoheTexcoord
+match = vs, 7fec12c0, ResourceBohePosition
+match = ps, old_body_hash, ResourceBoheBodyDiffuse
+
+drawindexed = auto
+```
+
+同一 stage 可以写多条 `match`。运行时不按书写顺序决定优先级，而是固定为：
+先拿动态资源池做 pointer map 检索；命中则绑定并结束该槽位。未命中时，再拿静态资源区
+做普通 hash 检索。
+
+## 风险与校验
 
 - `cs-cb0[0]` 必须确认为当前游戏管线下稳定的 segment key。
 - `cs-cb0[n]` 必须来自 CPU shadow，不能在 Dispatch 热路径做 staging copy / Map。
