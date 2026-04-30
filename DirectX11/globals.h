@@ -340,6 +340,99 @@ typedef std::vector<FastTextureOverrideCandidate> FastTextureOverrideCandidateLi
 typedef std::unordered_map<UINT, FastTextureOverrideCandidateList> FastTextureOverrideFirstIndexMap;
 typedef std::unordered_map<UINT, FastTextureOverrideFirstIndexMap> FastTextureOverrideDrawIndexedMap;
 
+struct CollectorCSSlot {
+	wchar_t type;
+	UINT slot;
+
+	CollectorCSSlot() :
+		type(L'\0'),
+		slot(0)
+	{}
+
+	CollectorCSSlot(wchar_t type, UINT slot) :
+		type(type),
+		slot(slot)
+	{}
+};
+
+struct CollectorCBValue {
+	UINT slot;
+	UINT index;
+
+	CollectorCBValue() :
+		slot(0),
+		index(0)
+	{}
+
+	CollectorCBValue(UINT slot, UINT index) :
+		slot(slot),
+		index(index)
+	{}
+};
+
+struct CollectorMatchHash {
+	CollectorCSSlot source;
+	uint32_t hash;
+
+	CollectorMatchHash() :
+		hash(0)
+	{}
+};
+
+struct CollectorCBCondition {
+	CollectorCBValue source;
+	uint32_t value;
+
+	CollectorCBCondition() :
+		value(0)
+	{}
+};
+
+struct CollectorRecord {
+	UINT key;
+	ID3D11Resource *source;
+	uint32_t source_hash;
+	UINT byte_width;
+
+	CollectorRecord() :
+		key(0),
+		source(NULL),
+		source_hash(0),
+		byte_width(0)
+	{}
+};
+
+struct CollectorGroup {
+	ID3D11Resource *group_resource;
+	std::map<UINT, CollectorRecord> records;
+
+	CollectorGroup() :
+		group_resource(NULL)
+	{}
+};
+
+struct CollectorRule {
+	std::wstring ini_section;
+	CollectorCSSlot group_slot;
+	CollectorCSSlot collect_source_slot;
+	CollectorCBValue collect_key;
+	std::vector<CollectorMatchHash> match_hashes;
+	std::vector<CollectorCBCondition> post_conditions;
+	CustomResource *atlas_resource;
+	CommandList post_command_list;
+	std::unordered_map<ID3D11Resource*, CollectorGroup> groups;
+	unsigned frame_no;
+	bool valid;
+
+	CollectorRule() :
+		atlas_resource(NULL),
+		frame_no(0),
+		valid(false)
+	{}
+};
+
+typedef std::vector<CollectorRule> CollectorRules;
+
 // We use this when collecting resource info for ShaderUsage.txt to take a
 // snapshot of the resource handle, hash and original hash. We used to just
 // save the resource handle, but that was problematic since handles can get
@@ -574,6 +667,10 @@ struct Globals
 	std::vector<UINT> mFastTextureMatchVBSlots;
 	std::vector<UINT> mFastTextureMatchVSSlots;
 	std::vector<UINT> mFastTextureMatchPSSlots;
+	CollectorRules mCollectors;
+	std::vector<UINT> mCollectorCSSRVSlots;
+	std::vector<UINT> mCollectorCSUAVSlots;
+	std::vector<UINT> mCollectorCSCBSlots;
 
 	// Statistics
 	///////////////////////////////////////////////////////////////////////

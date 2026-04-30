@@ -69,8 +69,9 @@ checktextureoverride = ib
 - `match = stage, hash, Resource` 已实现为有序 command-list 命令，
   可在同一个 override 里与 `drawindexed = auto` / `draw = from_caller`
   交替出现。
-- 当前已实现的是静态 resource hash 匹配；`dynamic`、`Collector`、
-  `DynamicBuffer`、BoneAtlas 和 fast action stream 仍属于后续阶段。
+- 当前已实现的是静态 resource hash 匹配，以及 Collector v1 的
+  CS 收集 / CB shadow / BoneAtlas build / `post run` 触发。
+  `dynamic`、`DynamicBuffer`、动态输出映射和 fast action stream 仍属于后续阶段。
 - 源码不自动恢复 `match` 改写过的槽位。需要恢复时由 ini 显式写
   store/restore command list；这样避免额外热路径开销，也让 frame analysis
   能看到真实替换后的槽位状态。
@@ -465,15 +466,17 @@ OP_RESTORE_TOUCHED_STATE
    - 对常见整体错位布局使用 bit layout hint 生成批量绑定。
    - layout hint 未命中时仍按 `slotMask` 执行有就绑、无就跳过。
 
-9. Collector fast gate
+9. Collector fast gate（已完成 v1）
    - 解析 `Collector*` section 和 `match_cs_*_hash`。
    - Hook `CSSetShaderResources` / `CSSetUnorderedAccessViews`，只追踪 collector 规则需要的槽。
    - `Dispatch` 时只比较 cached slot hash、resource pointer 和 cb0 shadow。
+   - v1 只处理普通 `Dispatch`，不处理 `DispatchIndirect`。
 
-10. Collector build
+10. Collector build（已完成 v1）
    - `collect = write, ...` / `pre collect = write, ...` 只记录 group、key 与 `cs-t0` 指针。
    - 结束段 `post collect = build, ...` 才把当前 group 写入 BoneAtlas。
-   - BoneAtlas 按 `cs-cb0[0]` key 从小到大连续布局。
+   - BoneAtlas 按 `collect = write` 指定的 key 从小到大连续布局。
+   - v1 只支持 Buffer -> Buffer `CopySubresourceRegion`，复制整个源 buffer。
 
 11. DynamicBuffer resources
    - 扩展 `[ResourceXXX] type = DynamicBuffer`，支持 `like`、`count` 和显式 desc override。
@@ -506,7 +509,7 @@ bone3 = packed >> 24
 `BoneAtlas` 是临时工作区，可以逐轮覆盖。每个 pose 轮次必须分配独立的动态输出
 `mod_u0/mod_u1`，至少保留到本帧后续 draw 完成。
 
-### 动态资源定义
+### 动态资源定义（后续阶段）
 
 动态输出仍然使用原版风格的 `[ResourceXXX]` section，不新增单独的动态资源 section。
 区别只在 `type`：
@@ -543,28 +546,29 @@ CS 收集不维护 shader hash 作为主规则，也不再通过 `TextureOverrid
 
 ```ini
 [CollectorYHPlayerBodyBones]
-match_cs_u0_hash = dc7f2baf
-match_cs_u1_hash = b1c65387
+group = cs-u0
 
-match_cs_t1_hash = 9337f625
-match_cs_t2_hash = d0b09bfb
-match_cs_t3_hash = 7fec12c0
+match_cs_t0_hash = 695f7d04
+match_cs_u0_hash = 52a23f59
 
-pre collect = write, cs-t0, cs-cb0[0]
+collect = write, cs-t0, cs-cb0[1]
 
-if cs-cb0[0] == 50316 && cs-cb0[2] == 8666
-    post collect = build, ResourceBoheBoneAtlas, cs-u0:ResourceBoheOutNormal, cs-u1:ResourceBoheOutPosition
+if cs-cb0[1] == 50316 && cs-cb0[2] == 8666
+    post collect = build, ResourceBoheBoneAtlas
     post run = CommandList_BoheSkinPost
 endif
 ```
 
 其中：
 
-- `match_cs_u0_hash` / `match_cs_u1_hash` 确认这是会产出后续 normal/vb0 的蒙皮输出。
-- `match_cs_t1_hash` / `match_cs_t2_hash` / `match_cs_t3_hash` 确认这是目标模型的静态输入。
-- `cs-cb0[0]` 作为 segment key。
-- `cs-cb0[0]` 与 `cs-cb0[2]` 的组合判断当前 dispatch 是否为这一轮结束段。
-- `pre collect` 在原 Dispatch 前执行，`post collect` / `post run` 在原 Dispatch 后执行。
+- `group = cs-u0` 使用当前 `cs-u0` 底层 resource pointer 分组，避免多人同屏、
+  主体/残影混在一起。v1 只支持单个 group 槽位。
+- `match_cs_t0_hash` / `match_cs_u0_hash` 确认这是目标 CS 状态；可以继续加
+  `match_cs_tN_hash` / `match_cs_uN_hash` 缩小命中范围。
+- `cs-cb0[1]` 作为 segment key，`collect = write` 是 keyed overwrite。
+- `cs-cb0[1]` 与 `cs-cb0[2]` 的组合判断当前 dispatch 是否为这一轮结束段。
+- `collect` 在原 Dispatch 前执行，`post collect` / `post run` 在原 Dispatch 后执行。
+- v1 的 `post collect` 只接受 `build, ResourceXXX`，不在此阶段建立动态输出映射。
 
 `Collector*` 是异环 fast path 新增 section，不是原版 `ShaderOverride`，
 也不是普通 `CommandList`。加载阶段应把这些声明编译成 native collector rule。
@@ -589,7 +593,7 @@ collect = 功能, 参数...
 ```ini
 collect = write, cs-t0, cs-cb0[0]
 pre collect = write, cs-t0, cs-cb0[0]
-post collect = build, ResourceBoheBoneAtlas, cs-u0:ResourceBoheOutNormal, cs-u1:ResourceBoheOutPosition
+post collect = build, ResourceBoheBoneAtlas
 ```
 
 含义：
@@ -605,16 +609,15 @@ post collect = build, ResourceBoheBoneAtlas, cs-u0:ResourceBoheOutNormal, cs-u1:
 结束段后执行：
 
 ```ini
-post collect = build, ResourceBoheBoneAtlas, cs-u0:ResourceBoheOutNormal, cs-u1:ResourceBoheOutPosition
+post collect = build, ResourceBoheBoneAtlas
 ```
 
 含义：
 
-- 只 build 当前 `cs-u0/cs-u1` resource pair 对应的 group。
-- 按 key 从小到大，把收集到的 `cs-t0` 连续写入 `ResourceBoheBoneAtlas`。
-- 当前 `cs-u0` 是 original normal/dynamic attr 输出，对应动态资源池 `ResourceBoheOutNormal`。
-- 当前 `cs-u1` 是 original position/vb0 输出，对应动态资源池 `ResourceBoheOutPosition`。
-- build 阶段只准备本轮动态输出 slot 和映射上下文；映射必须在后续 post skin 写完后才激活。
+- 只 build 当前 `group = ...` resource pointer 对应的 group。
+- 按 key 从小到大，把收集到的 `cs-t0` 源 buffer 整个连续复制到 `ResourceBoheBoneAtlas`。
+- v1 不在 build 阶段分配动态输出 slot，也不建立 original -> mod 映射。
+- build 成功后才执行 `post run`；build 失败会清理当前 group，且不执行 `post run`。
 
 `collect` / `pre collect` / `post collect` 只允许出现在 `Collector*` fast section 内。它们不进入
 原版 CommandList 解释器，也不使用 `filter_index` 作为中间标签。
@@ -625,7 +628,8 @@ post predicate，并把待执行的 post actions 挂到当前 `DispatchContext`�
 
 ### BoneAtlas 布局
 
-`write` 模式不依赖 dispatch 顺序。每个 group build 时按 `cs-cb0[0]` key 从小到大排序，
+`write` 模式不依赖 dispatch 顺序。每个 group build 时按 `collect = write` 指定的 key
+从小到大排序，
 将各段 `cs-t0` 连续写入 BoneAtlas：
 
 ```text
@@ -668,9 +672,10 @@ cs-u1 = ResourceBoheOutPosition
 run = CustomShaderBoheBorrowF33
 ```
 
-`ResourceBoheOutNormal` / `ResourceBoheOutPosition` 在 collector post context 中解析为
-build 刚分配的动态 pool slot。动态资源定义不指定游戏槽位；它只声明资源池。后续 draw
-智能绑定在当前实际槽位原地替换。
+`ResourceBoheOutNormal` / `ResourceBoheOutPosition` 在后续 DynamicBuffer 阶段才会在
+collector post context 中解析为本轮 pool slot。当前 Collector v1 只负责 build
+BoneAtlas 并触发 `post run`；`post run` 内使用的资源仍按现有 Resource/CommandList
+语义显式绑定。
 
 `post run` 执行期间必须暂停 collector fast gate，避免 `CommandList_BoheSkinPost`
 里的自定义 dispatch 再次触发本 collector。
@@ -689,14 +694,15 @@ Collector 应放在框架公共 ini 中，或后续通过显式 source 引用公
 
 ### 分组与映射
 
-collector 内部按原游戏输出 resource pair 分组：
+Collector v1 内部按 `group = cs-u0` 指定的单个底层 resource pointer 分组：
 
 ```text
-group key = collector_id + current cs-u0 resource pointer + current cs-u1 resource pointer
+group key = collector_id + current cs-u0 resource pointer
 ```
 
-同皮肤多人、主体和残影即使 IB/VB/hash/firstindex 相同，只要原游戏输出的 u0/u1
-resource 不同，就会形成不同 group：
+同皮肤多人、主体和残影即使 IB/VB/hash/firstindex 相同，只要原游戏输出的 group
+resource 不同，就会形成不同 group。后续动态映射阶段会扩展为 original resource
+pointer 到动态输出的映射：
 
 ```text
 original_u0_A/original_u1_A -> mod_u0_A/mod_u1_A
@@ -716,7 +722,7 @@ vs/ps t slot resource == original_u0 -> bind mod_u0
 - `original_u1 -> ResourceBoheOutPosition`，默认只替换 `vb*`。
 - 跨类型替换必须由 ini 显式允许。
 
-映射每帧清空，并递增 map version 让 draw 侧动态 `match` 失效重算。动态输出池固定大小，
+后续动态映射阶段中，映射每帧清空，并递增 map version 让 draw 侧动态 `match` 失效重算。动态输出池固定大小，
 超出直接跳过本轮并记录 debug warning，不运行时无限创建资源。
 
 ## 期望 ini 写法
@@ -782,21 +788,21 @@ Collector 负责 CS 阶段过滤、收集局部骨骼，并在结束段后构建
 
 ```ini
 [CollectorYHPlayerBodyBones]
-match_cs_u0_hash = dc7f2baf
-match_cs_u1_hash = b1c65387
-match_cs_t1_hash = 9337f625
-match_cs_t2_hash = d0b09bfb
-match_cs_t3_hash = 7fec12c0
+group = cs-u0
 
-pre collect = write, cs-t0, cs-cb0[0]
+match_cs_t0_hash = 695f7d04
+match_cs_u0_hash = 52a23f59
 
-if cs-cb0[0] == 50316 && cs-cb0[2] == 8666
-    post collect = build, ResourceBoheBoneAtlas, cs-u0:ResourceBoheOutNormal, cs-u1:ResourceBoheOutPosition
+collect = write, cs-t0, cs-cb0[1]
+
+if cs-cb0[1] == 50316 && cs-cb0[2] == 8666
+    post collect = build, ResourceBoheBoneAtlas
     post run = CommandList_BoheSkinPost
 endif
 ```
 
-后处理继续使用普通 CommandList 风格；动态 Resource 在 collector post context 内解析到本轮 pool slot：
+后处理继续使用普通 CommandList 风格。当前 v1 的 `post run` 只是触发现有 command list；
+动态 Resource 解析到本轮 pool slot 是下一阶段：
 
 ```ini
 [CommandList_BoheSkinPost]
@@ -844,13 +850,14 @@ drawindexed = auto
 
 - `cs-cb0[0]` 必须确认为当前游戏管线下稳定的 segment key。
 - `cs-cb0[n]` 必须来自 CPU shadow，不能在 Dispatch 热路径做 staging copy / Map。
-- `CSSetConstantBuffers1` 的 `FirstConstant` 偏移必须参与 `cs-cb0[n]` 读取。
+- Collector v1 只覆盖普通 `CSSetConstantBuffers`；若游戏改用
+  `CSSetConstantBuffers1` 和 `FirstConstant`，需要单独扩展 shadow offset 语义。
 - 同一 group 内 key 应唯一；重复 key 只表示覆盖同一段。
 - `cs-t0` copy 大小来自 view/resource 描述，不能使用 `cs-cb0[2]`。
 - `write` 收集到的 `cs-t0/u0/u1` resource pointer 必须 `AddRef` 到 group build 或帧末清理。
 - build 失败、BoneAtlas 容量不足、动态输出 slot 不足时，整组跳过，不建立映射。
-- dynamic resource 在 collector post context 外被绑定时 warning + no-op。
-- post skin 成功写入动态输出后才能提交映射；失败时不能建立 original -> mod 映射。
+- dynamic resource 在 collector post context 外被绑定时 warning + no-op（后续 DynamicBuffer 阶段）。
+- post skin 成功写入动态输出后才能提交映射；失败时不能建立 original -> mod 映射（后续 DynamicBuffer 阶段）。
 - post skin 内部 dispatch 必须暂停 collector，避免递归收集自身。
 - post skin 修改的 CS 状态必须最小保存/恢复，只恢复实际 touched slots。
 - PackPalette / BorrowF33 前必须处理 SRV/UAV 同 resource 读写冲突。
@@ -867,4 +874,4 @@ drawindexed = auto
 - CS collector 热路径不运行通用 CommandList 解释器；`Dispatch` 判断只比较 cached
   slot hash、resource pointer 和 cb0 shadow。
 - `collect = write, ...` / `pre collect = write, ...` 只记录指针与 key，不执行 copy/dispatch。
-- `post collect = build, ...` 只在结束段后执行 BoneAtlas build 和动态输出准备。
+- `post collect = build, ...` 只在结束段后执行 BoneAtlas build；动态输出准备是后续阶段。

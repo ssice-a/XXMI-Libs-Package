@@ -1924,12 +1924,12 @@ void ResourceHandleInfo::WriteDataCacheRegion(const void* src, size_t region_siz
 // This forces region hashes to be recomputed the next time they are requested.
 void ResourceHandleInfo::ClearDataCache()
 {
-	if (!cached_data_valid)
-		return;
 	//LogInfo("ResourceHandleInfo::ClearDataCache\n");
 	// Drop all cached hashes and CPU snapshot.
 	region_hashes_cache.Clear();
 	cached_data.clear();
+	cached_data_size = 0;
+	cached_data_hash = 0;
 
 	cached_data_valid = false;
 }

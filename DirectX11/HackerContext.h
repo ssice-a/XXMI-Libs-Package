@@ -55,6 +55,21 @@ struct DispatchContext
 {
 	CommandList *post_commands;
 	DrawCallInfo call_info;
+	struct CollectorPostAction {
+		CollectorRule *collector;
+		ID3D11Resource *group_resource;
+
+		CollectorPostAction() :
+			collector(NULL),
+			group_resource(NULL)
+		{}
+
+		CollectorPostAction(CollectorRule *collector, ID3D11Resource *group_resource) :
+			collector(collector),
+			group_resource(group_resource)
+		{}
+	};
+	std::vector<CollectorPostAction> collector_post_actions;
 
 	DispatchContext(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) :
 		post_commands(NULL),
@@ -139,7 +154,18 @@ private:
 		uint32_t hash;
 		bool hash_valid;
 	} mFastCurrentVSSRV[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT],
-		mFastCurrentPSSRV[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+		mFastCurrentPSSRV[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT],
+		mCollectorCurrentCSSRV[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+	struct FastUnorderedAccessBinding {
+		ID3D11UnorderedAccessView *view;
+		ID3D11Resource *resource;
+		uint32_t hash;
+		bool hash_valid;
+	} mCollectorCurrentCSUAV[D3D11_PS_CS_UAV_REGISTER_COUNT];
+	struct FastConstantBufferBinding {
+		ID3D11Buffer *buffer;
+	} mCollectorCurrentCSCB[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+	bool mCollectorPaused;
 	std::vector<ID3D11Resource *> mCurrentRenderTargets;
 	ID3D11Resource *mCurrentDepthTarget;
 	UINT mCurrentPSUAVStartSlot;
@@ -159,6 +185,14 @@ private:
 	void TrackFastShaderResources(FastShaderResourceBinding *current_srvs, UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews);
 	bool GetFastShaderResourceHash(FastShaderResourceBinding *binding, uint32_t *hash);
 	bool GetFastVertexBufferHash(VertexBufferBinding *binding, uint32_t *hash);
+	void TrackCollectorCSShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews);
+	void TrackCollectorCSUnorderedAccessViews(UINT StartSlot, UINT NumUAVs, ID3D11UnorderedAccessView *const *ppUnorderedAccessViews);
+	void TrackCollectorCSConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers);
+	bool ResolveCollectorResource(const CollectorCSSlot &slot, ID3D11Resource **resource, uint32_t *hash, bool need_hash);
+	bool ReadCollectorCBValue(const CollectorCBValue &source, uint32_t *value);
+	void ProcessCollectorsBeforeDispatch(DispatchContext *context);
+	void ProcessCollectorsAfterDispatch(DispatchContext *context);
+	bool BuildCollectorBoneAtlas(CollectorRule *collector, ID3D11Resource *group_resource);
 	bool BeforeDispatch(DispatchContext *context);
 	void AfterDispatch(DispatchContext *context);
 	template <class ID3D11Shader,

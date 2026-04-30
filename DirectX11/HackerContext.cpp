@@ -76,6 +76,10 @@ HackerContext::HackerContext(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pCon
 	memset(&mCurrentIndexBufferBinding, 0, sizeof(mCurrentIndexBufferBinding));
 	memset(mFastCurrentVSSRV, 0, sizeof(mFastCurrentVSSRV));
 	memset(mFastCurrentPSSRV, 0, sizeof(mFastCurrentPSSRV));
+	memset(mCollectorCurrentCSSRV, 0, sizeof(mCollectorCurrentCSSRV));
+	memset(mCollectorCurrentCSUAV, 0, sizeof(mCollectorCurrentCSUAV));
+	memset(mCollectorCurrentCSCB, 0, sizeof(mCollectorCurrentCSCB));
+	mCollectorPaused = false;
 	mCurrentVertexShader = 0;
 	mCurrentVertexShaderHandle = NULL;
 	mCurrentPixelShader = 0;
@@ -907,6 +911,352 @@ void HackerContext::TrackFastShaderResources(FastShaderResourceBinding *current_
 	}
 }
 
+void HackerContext::TrackCollectorCSShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews)
+{
+	if (G->mCollectors.empty())
+		return;
+
+	for (UINT slot : G->mCollectorCSSRVSlots) {
+		if (slot < StartSlot || slot >= StartSlot + NumViews ||
+				slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+			continue;
+		UINT idx = slot - StartSlot;
+		if (ppShaderResourceViews)
+			mCollectorCurrentCSSRV[slot].view = ppShaderResourceViews[idx];
+		else
+			mCollectorCurrentCSSRV[slot].view = NULL;
+		mCollectorCurrentCSSRV[slot].resource = NULL;
+		mCollectorCurrentCSSRV[slot].hash = 0;
+		mCollectorCurrentCSSRV[slot].hash_valid = false;
+	}
+}
+
+void HackerContext::TrackCollectorCSUnorderedAccessViews(UINT StartSlot, UINT NumUAVs, ID3D11UnorderedAccessView *const *ppUnorderedAccessViews)
+{
+	if (G->mCollectors.empty())
+		return;
+
+	for (UINT slot : G->mCollectorCSUAVSlots) {
+		if (slot < StartSlot || slot >= StartSlot + NumUAVs ||
+				slot >= D3D11_PS_CS_UAV_REGISTER_COUNT)
+			continue;
+		UINT idx = slot - StartSlot;
+		if (ppUnorderedAccessViews)
+			mCollectorCurrentCSUAV[slot].view = ppUnorderedAccessViews[idx];
+		else
+			mCollectorCurrentCSUAV[slot].view = NULL;
+		mCollectorCurrentCSUAV[slot].resource = NULL;
+		mCollectorCurrentCSUAV[slot].hash = 0;
+		mCollectorCurrentCSUAV[slot].hash_valid = false;
+	}
+}
+
+void HackerContext::TrackCollectorCSConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers)
+{
+	if (G->mCollectors.empty())
+		return;
+
+	for (UINT slot : G->mCollectorCSCBSlots) {
+		if (slot < StartSlot || slot >= StartSlot + NumBuffers ||
+				slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
+			continue;
+		UINT idx = slot - StartSlot;
+		if (ppConstantBuffers)
+			mCollectorCurrentCSCB[slot].buffer = ppConstantBuffers[idx];
+		else
+			mCollectorCurrentCSCB[slot].buffer = NULL;
+	}
+}
+
+bool HackerContext::ResolveCollectorResource(const CollectorCSSlot &slot, ID3D11Resource **resource, uint32_t *hash, bool need_hash)
+{
+	FastShaderResourceBinding *srv_binding = NULL;
+	FastUnorderedAccessBinding *uav_binding = NULL;
+	ID3D11Resource *resolved = NULL;
+	uint32_t resolved_hash = 0;
+
+	if (resource)
+		*resource = NULL;
+	if (hash)
+		*hash = 0;
+
+	if (slot.type == L't') {
+		if (slot.slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+			return false;
+		srv_binding = &mCollectorCurrentCSSRV[slot.slot];
+		if (!srv_binding->view)
+			return false;
+		if (!srv_binding->resource) {
+			srv_binding->view->GetResource(&srv_binding->resource);
+			if (!srv_binding->resource)
+				return false;
+			srv_binding->resource->Release();
+		}
+		resolved = srv_binding->resource;
+		if (need_hash && !srv_binding->hash_valid) {
+			EnterCriticalSectionPretty(&G->mCriticalSection);
+				srv_binding->hash = GetResourceHash(resolved);
+			LeaveCriticalSection(&G->mCriticalSection);
+			srv_binding->hash_valid = true;
+		}
+		resolved_hash = srv_binding->hash;
+	} else if (slot.type == L'u') {
+		if (slot.slot >= D3D11_PS_CS_UAV_REGISTER_COUNT)
+			return false;
+		uav_binding = &mCollectorCurrentCSUAV[slot.slot];
+		if (!uav_binding->view)
+			return false;
+		if (!uav_binding->resource) {
+			uav_binding->view->GetResource(&uav_binding->resource);
+			if (!uav_binding->resource)
+				return false;
+			uav_binding->resource->Release();
+		}
+		resolved = uav_binding->resource;
+		if (need_hash && !uav_binding->hash_valid) {
+			EnterCriticalSectionPretty(&G->mCriticalSection);
+				uav_binding->hash = GetResourceHash(resolved);
+			LeaveCriticalSection(&G->mCriticalSection);
+			uav_binding->hash_valid = true;
+		}
+		resolved_hash = uav_binding->hash;
+	} else {
+		return false;
+	}
+
+	if (resource)
+		*resource = resolved;
+	if (hash)
+		*hash = resolved_hash;
+	return !!resolved;
+}
+
+bool HackerContext::ReadCollectorCBValue(const CollectorCBValue &source, uint32_t *value)
+{
+	ResourceHandleInfo *info = NULL;
+	size_t offset;
+
+	if (value)
+		*value = 0;
+	if (source.slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
+		return false;
+	if (!mCollectorCurrentCSCB[source.slot].buffer)
+		return false;
+
+	offset = (size_t)source.index * sizeof(uint32_t);
+
+	EnterCriticalSectionPretty(&G->mCriticalSection);
+		info = GetResourceHandleInfo(mCollectorCurrentCSCB[source.slot].buffer);
+		if (!info || !info->cached_data_valid ||
+				offset + sizeof(uint32_t) > info->cached_data_size) {
+			LeaveCriticalSection(&G->mCriticalSection);
+			return false;
+		}
+		memcpy(value, info->cached_data.data() + offset, sizeof(uint32_t));
+	LeaveCriticalSection(&G->mCriticalSection);
+
+	return true;
+}
+
+static void ClearCollectorGroup(CollectorRule *collector, ID3D11Resource *group_resource)
+{
+	auto group_it = collector->groups.find(group_resource);
+	if (group_it == collector->groups.end())
+		return;
+
+	CollectorGroup &group = group_it->second;
+	for (auto &record_it : group.records) {
+		if (record_it.second.source)
+			record_it.second.source->Release();
+	}
+	if (group.group_resource)
+		group.group_resource->Release();
+	collector->groups.erase(group_it);
+}
+
+static void ClearCollectorGroups(CollectorRule *collector)
+{
+	while (!collector->groups.empty())
+		ClearCollectorGroup(collector, collector->groups.begin()->first);
+}
+
+void HackerContext::ProcessCollectorsBeforeDispatch(DispatchContext *context)
+{
+	ID3D11Resource *group_resource = NULL;
+	ID3D11Resource *source_resource = NULL;
+	uint32_t hash = 0;
+	uint32_t key = 0;
+	bool matched, post_matched;
+
+	if (G->mCollectors.empty() || mCollectorPaused ||
+			context->call_info.type != DrawCall::Dispatch)
+		return;
+
+	for (auto &collector : G->mCollectors) {
+		if (!collector.valid)
+			continue;
+
+		if (collector.frame_no != G->frame_no) {
+			ClearCollectorGroups(&collector);
+			collector.frame_no = G->frame_no;
+		}
+
+		matched = true;
+		for (auto &match : collector.match_hashes) {
+			if (!ResolveCollectorResource(match.source, NULL, &hash, true) ||
+					hash != match.hash) {
+				matched = false;
+				break;
+			}
+		}
+		if (!matched)
+			continue;
+
+		if (!ResolveCollectorResource(collector.group_slot, &group_resource, NULL, false))
+			continue;
+		if (!ResolveCollectorResource(collector.collect_source_slot, &source_resource, &hash, true))
+			continue;
+		if (!ReadCollectorCBValue(collector.collect_key, &key))
+			continue;
+
+		CollectorGroup &group = collector.groups[group_resource];
+		if (!group.group_resource) {
+			group.group_resource = group_resource;
+			group_resource->AddRef();
+		}
+
+		auto old_record = group.records.find(key);
+		if (old_record != group.records.end() && old_record->second.source)
+			old_record->second.source->Release();
+
+		CollectorRecord record;
+		record.key = key;
+		record.source = source_resource;
+		record.source_hash = hash;
+		record.byte_width = 0;
+		source_resource->AddRef();
+		group.records[key] = record;
+
+		if (G->analyse_frame)
+			FrameAnalysisLog("3DMigoto Collector [%S] write group=0x%p key=%u cs-%lc%u=0x%p hash=%08x\n",
+					collector.ini_section.c_str(), group_resource, key,
+					collector.collect_source_slot.type, collector.collect_source_slot.slot,
+					source_resource, hash);
+
+		post_matched = true;
+		for (auto &condition : collector.post_conditions) {
+			uint32_t value;
+			if (!ReadCollectorCBValue(condition.source, &value) ||
+					value != condition.value) {
+				post_matched = false;
+				break;
+			}
+		}
+		if (post_matched)
+			context->collector_post_actions.emplace_back(&collector, group_resource);
+	}
+}
+
+bool HackerContext::BuildCollectorBoneAtlas(CollectorRule *collector, ID3D11Resource *group_resource)
+{
+	auto group_it = collector->groups.find(group_resource);
+	ID3D11Resource *atlas = NULL;
+	ID3D11Buffer *atlas_buffer = NULL;
+	D3D11_RESOURCE_DIMENSION dim;
+	D3D11_BUFFER_DESC atlas_desc;
+	UINT dst_offset = 0;
+
+	if (group_it == collector->groups.end())
+		return false;
+
+	CollectorGroup &group = group_it->second;
+	if (group.records.empty())
+		return false;
+
+	collector->atlas_resource->Substantiate(mOrigDevice1, D3D11_BIND_SHADER_RESOURCE, (D3D11_RESOURCE_MISC_FLAG)0);
+	atlas = collector->atlas_resource->resource;
+	if (!atlas)
+		goto fail;
+
+	atlas->GetType(&dim);
+	if (dim != D3D11_RESOURCE_DIMENSION_BUFFER)
+		goto fail;
+
+	atlas_buffer = (ID3D11Buffer*)atlas;
+	atlas_buffer->GetDesc(&atlas_desc);
+
+	for (auto &record_it : group.records) {
+		ID3D11Resource *src = record_it.second.source;
+		ID3D11Buffer *src_buffer = NULL;
+		D3D11_BUFFER_DESC src_desc;
+
+		if (!src)
+			goto fail;
+		src->GetType(&dim);
+		if (dim != D3D11_RESOURCE_DIMENSION_BUFFER)
+			goto fail;
+		src_buffer = (ID3D11Buffer*)src;
+		src_buffer->GetDesc(&src_desc);
+		if (dst_offset > atlas_desc.ByteWidth ||
+				src_desc.ByteWidth > atlas_desc.ByteWidth - dst_offset)
+			goto fail;
+		record_it.second.byte_width = src_desc.ByteWidth;
+		dst_offset += src_desc.ByteWidth;
+	}
+
+	dst_offset = 0;
+	for (auto &record_it : group.records) {
+		D3D11_BOX src_box;
+		ID3D11Resource *src = record_it.second.source;
+
+		src_box.left = 0;
+		src_box.right = record_it.second.byte_width;
+		src_box.top = 0;
+		src_box.bottom = 1;
+		src_box.front = 0;
+		src_box.back = 1;
+		mOrigContext1->CopySubresourceRegion(atlas, 0, dst_offset, 0, 0, src, 0, &src_box);
+		dst_offset += record_it.second.byte_width;
+	}
+
+	if (G->analyse_frame)
+		FrameAnalysisLog("3DMigoto Collector [%S] build group=0x%p records=%u bytes=%u -> [%S]\n",
+				collector->ini_section.c_str(), group_resource,
+				(unsigned)group.records.size(), dst_offset,
+				collector->atlas_resource->name.c_str());
+	return true;
+
+fail:
+	if (G->analyse_frame)
+		FrameAnalysisLog("3DMigoto Collector [%S] build failed group=0x%p records=%u -> [%S]\n",
+				collector->ini_section.c_str(), group_resource,
+				(unsigned)group.records.size(),
+				collector->atlas_resource ? collector->atlas_resource->name.c_str() : L"<null>");
+	return false;
+}
+
+void HackerContext::ProcessCollectorsAfterDispatch(DispatchContext *context)
+{
+	if (context->collector_post_actions.empty())
+		return;
+
+	for (auto &action : context->collector_post_actions) {
+		bool built = BuildCollectorBoneAtlas(action.collector, action.group_resource);
+		if (built && !action.collector->post_command_list.commands.empty()) {
+			bool was_paused = mCollectorPaused;
+			if (G->analyse_frame)
+				FrameAnalysisLog("3DMigoto Collector [%S] post run\n",
+						action.collector->ini_section.c_str());
+			mCollectorPaused = true;
+			RunCommandList(mHackerDevice, this, &action.collector->post_command_list,
+					&context->call_info, true);
+			mCollectorPaused = was_paused;
+		}
+		ClearCollectorGroup(action.collector, action.group_resource);
+	}
+	context->collector_post_actions.clear();
+}
+
 void HackerContext::ProcessFastTextureOverridesBeforeDraw(DrawContext &data)
 {
 	FastTextureOverrideDrawIndexedMap::iterator fast;
@@ -1486,12 +1836,26 @@ void HackerContext::TrackAndDivertMap(HRESULT map_hr, ID3D11Resource *pResource,
 			divert = MapTrackRegionHashes(pResource, MapType, &dim);
 	}
 
+	if (!G->mCollectors.empty() && write && dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+		buf = (ID3D11Buffer*)pResource;
+		buf->GetDesc(&buf_desc);
+		if (buf_desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)
+			track = true;
+	}
+
 	if (!track && !divert)
 		goto out_profile;
 
 	map_info = &mMappedResources[pResource];
 	map_info->mapped_writable = write;
 	memcpy(&map_info->map, pMappedResource, sizeof(D3D11_MAPPED_SUBRESOURCE));
+
+	if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+		buf = (ID3D11Buffer*)pResource;
+		buf->GetDesc(&buf_desc);
+		map_info->size = buf_desc.ByteWidth;
+		map_info->bind_flags = buf_desc.BindFlags;
+	}
 
 	if (!divertable || !divert)
 		goto out_profile;
@@ -1566,6 +1930,73 @@ void UpdateResourceDataCacheFromMap(ID3D11Resource* pResource, const void* data,
 	//LogInfo("Unmap CacheBufferData size=%d, hash=%08lx, data_hash=%08lx, pResource=0x%p\n", size, info->hash, info->cached_data_hash, pResource);
 }
 
+static bool GetCollectorConstantBufferDesc(ID3D11Resource *resource, D3D11_BUFFER_DESC *desc)
+{
+	D3D11_RESOURCE_DIMENSION dim;
+
+	if (G->mCollectors.empty() || !resource || !desc)
+		return false;
+
+	resource->GetType(&dim);
+	if (dim != D3D11_RESOURCE_DIMENSION_BUFFER)
+		return false;
+
+	((ID3D11Buffer*)resource)->GetDesc(desc);
+	return !!(desc->BindFlags & D3D11_BIND_CONSTANT_BUFFER);
+}
+
+static void UpdateCollectorConstantBufferCache(ID3D11Resource *resource,
+		const D3D11_BOX *box, const void *data)
+{
+	D3D11_BUFFER_DESC desc;
+	ResourceHandleInfo *info = NULL;
+	UINT offset = 0;
+	UINT size = 0;
+
+	if (!data || !GetCollectorConstantBufferDesc(resource, &desc))
+		return;
+
+	if (box) {
+		if (box->right <= box->left || box->right > desc.ByteWidth)
+			return;
+		offset = box->left;
+		size = box->right - box->left;
+	} else {
+		size = desc.ByteWidth;
+	}
+
+	EnterCriticalSectionPretty(&G->mCriticalSection);
+		info = GetResourceHandleInfo(resource);
+		if (!info) {
+			LeaveCriticalSection(&G->mCriticalSection);
+			return;
+		}
+		if (box) {
+			if (info->cached_data_valid)
+				info->WriteDataCacheRegion(data, size, offset);
+			else
+				info->ClearDataCache();
+		} else {
+			info->WriteDataCache(data, size);
+		}
+	LeaveCriticalSection(&G->mCriticalSection);
+}
+
+static void InvalidateCollectorConstantBufferCache(ID3D11Resource *resource)
+{
+	D3D11_BUFFER_DESC desc;
+	ResourceHandleInfo *info = NULL;
+
+	if (!GetCollectorConstantBufferDesc(resource, &desc))
+		return;
+
+	EnterCriticalSectionPretty(&G->mCriticalSection);
+		info = GetResourceHandleInfo(resource);
+		if (info)
+			info->ClearDataCache();
+	LeaveCriticalSection(&G->mCriticalSection);
+}
+
 void HackerContext::TrackAndDivertUnmap(ID3D11Resource *pResource, UINT Subresource)
 {
 	MappedResources::iterator i;
@@ -1584,6 +2015,10 @@ void HackerContext::TrackAndDivertUnmap(ID3D11Resource *pResource, UINT Subresou
 	map_info = &i->second;
 
 	if (G->track_region_hashes && map_info->bind_flags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER))
+		UpdateResourceDataCacheFromMap(pResource, map_info->map.pData, map_info->size);
+
+	if (!G->mCollectors.empty() && map_info->mapped_writable &&
+			(map_info->bind_flags & D3D11_BIND_CONSTANT_BUFFER))
 		UpdateResourceDataCacheFromMap(pResource, map_info->map.pData, map_info->size);
 
 	if (G->track_texture_updates == 1 && Subresource == 0 && map_info->mapped_writable)
@@ -1852,6 +2287,8 @@ STDMETHODIMP_(void) HackerContext::SOSetTargets(THIS_
 
 bool HackerContext::BeforeDispatch(DispatchContext *context)
 {
+	bool run_original = true;
+
 	if (G->hunting == HUNTING_MODE_ENABLED) {
 		if (G->DumpUsage)
 			RecordComputeShaderStats();
@@ -1879,15 +2316,20 @@ bool HackerContext::BeforeDispatch(DispatchContext *context)
 			// compute shaders. The main thing we care
 			// about is the command list, so just run that:
 			RunCommandList(mHackerDevice, this, &i->second.command_list, &context->call_info, false);
-			return !context->call_info.skip;
+			run_original = !context->call_info.skip;
 		}
 	}
 
-	return true;
+	if (run_original)
+		ProcessCollectorsBeforeDispatch(context);
+
+	return run_original;
 }
 
 void HackerContext::AfterDispatch(DispatchContext *context)
 {
+	ProcessCollectorsAfterDispatch(context);
+
 	if (context->post_commands)
 		RunCommandList(mHackerDevice, this, context->post_commands, &context->call_info, true);
 }
@@ -2025,10 +2467,12 @@ void CopySubresourceRegionCache(ID3D11Resource* pSrcResource, ID3D11Resource* pD
 	ResourceHandleInfo* src_info = GetResourceHandleInfo(pSrcResource);
 	ResourceHandleInfo* dst_info = GetResourceHandleInfo(pDstResource);
 
-	if (!src_info || !dst_info)
+	if (!src_info || !dst_info) {
+		LeaveCriticalSection(&G->mCriticalSection);
 		return;
+	}
 
-	UINT src_size = src_info->cached_data.size();
+	UINT src_size = (UINT)src_info->cached_data.size();
 
 	if (!src_info->cached_data_valid || src_offset + region_size > src_size) {
 		// Copy is happening from uncached data -> reset dst cache and leave it to slow fallback path.
@@ -2089,6 +2533,8 @@ STDMETHODIMP_(void) HackerContext::CopySubresourceRegion(THIS_
 	 mOrigContext1->CopySubresourceRegion(pDstResource, DstSubresource, replaceDstX, DstY, DstZ,
 		pSrcResource, SrcSubresource, pSrcBox);
 
+	InvalidateCollectorConstantBufferCache(pDstResource);
+
 	// We only update the destination resource hash when the entire
 	// subresource 0 is updated and pSrcBox is NULL. We could check if the
 	// pSrcBox fills the entire resource, but if the game is using pSrcBox
@@ -2144,6 +2590,8 @@ STDMETHODIMP_(void) HackerContext::CopyResource(THIS_
 				NULL                    // pSrcBox (can be NULL to copy whole buffer)
 			);
 
+			InvalidateCollectorConstantBufferCache(pDstResource);
+
 			if (G->track_texture_updates == 1)
 				PropagateResourceHash(pDstResource, pSrcResource);
 
@@ -2152,6 +2600,8 @@ STDMETHODIMP_(void) HackerContext::CopyResource(THIS_
 	}
 	
 	mOrigContext1->CopyResource(pDstResource, pSrcResource);
+
+	InvalidateCollectorConstantBufferCache(pDstResource);
 
 	if (G->track_texture_updates == 1)
 		PropagateResourceHash(pDstResource, pSrcResource);
@@ -2181,6 +2631,9 @@ STDMETHODIMP_(void) HackerContext::UpdateSubresource(THIS_
 
 	 mOrigContext1->UpdateSubresource(pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch,
 		SrcDepthPitch);
+
+	if (DstSubresource == 0)
+		UpdateCollectorConstantBufferCache(pDstResource, pDstBox, pSrcData);
 
 	// We only update the destination resource hash when the entire
 	// subresource 0 is updated and pDstBox is NULL. We could check if the
@@ -2292,6 +2745,9 @@ STDMETHODIMP_(void) HackerContext::ExecuteCommandList(THIS_
 		// This is equivalent to calling ClearState() afterwards, so we
 		// need to rebind the 3DMigoto resources now. See also
 		// FinishCommandList's RestoreDeferredContextState:
+		memset(mCollectorCurrentCSSRV, 0, sizeof(mCollectorCurrentCSSRV));
+		memset(mCollectorCurrentCSUAV, 0, sizeof(mCollectorCurrentCSUAV));
+		memset(mCollectorCurrentCSCB, 0, sizeof(mCollectorCurrentCSCB));
 		Bind3DMigotoResources();
 	}
 }
@@ -2401,6 +2857,7 @@ STDMETHODIMP_(void) HackerContext::CSSetShaderResources(THIS_
 	__in_ecount(NumViews)  ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
 	SetShaderResources<&ID3D11DeviceContext::CSSetShaderResources>(StartSlot, NumViews, ppShaderResourceViews);
+	TrackCollectorCSShaderResources(StartSlot, NumViews, ppShaderResourceViews);
 }
 
 STDMETHODIMP_(void) HackerContext::CSSetUnorderedAccessViews(THIS_
@@ -2423,6 +2880,7 @@ STDMETHODIMP_(void) HackerContext::CSSetUnorderedAccessViews(THIS_
 	}
 
 	mOrigContext1->CSSetUnorderedAccessViews(StartSlot, NumUAVs, ppUnorderedAccessViews, pUAVInitialCounts);
+	TrackCollectorCSUnorderedAccessViews(StartSlot, NumUAVs, ppUnorderedAccessViews);
 }
 
 
@@ -2551,6 +3009,7 @@ STDMETHODIMP_(void) HackerContext::CSSetConstantBuffers(THIS_
 	__in_ecount(NumBuffers)  ID3D11Buffer *const *ppConstantBuffers)
 {
 	 mOrigContext1->CSSetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
+	 TrackCollectorCSConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
 }
 
 STDMETHODIMP_(void) HackerContext::VSGetConstantBuffers(THIS_
@@ -2966,6 +3425,10 @@ STDMETHODIMP_(void) HackerContext::ClearState(THIS)
 {
 	 mOrigContext1->ClearState();
 
+	 memset(mCollectorCurrentCSSRV, 0, sizeof(mCollectorCurrentCSSRV));
+	 memset(mCollectorCurrentCSUAV, 0, sizeof(mCollectorCurrentCSUAV));
+	 memset(mCollectorCurrentCSCB, 0, sizeof(mCollectorCurrentCSCB));
+
 	 // ClearState() will unbind StereoParams and IniParams, so we need to
 	 // rebind them now:
 	 Bind3DMigotoResources();
@@ -2997,6 +3460,9 @@ STDMETHODIMP HackerContext::FinishCommandList(THIS_
 		// This is equivalent to calling ClearState() afterwards, so we
 		// need to rebind the 3DMigoto resources now. See also
 		// ExecuteCommandList's RestoreContextState:
+		memset(mCollectorCurrentCSSRV, 0, sizeof(mCollectorCurrentCSSRV));
+		memset(mCollectorCurrentCSUAV, 0, sizeof(mCollectorCurrentCSUAV));
+		memset(mCollectorCurrentCSCB, 0, sizeof(mCollectorCurrentCSCB));
 		Bind3DMigotoResources();
 	}
 
@@ -3500,6 +3966,7 @@ void STDMETHODCALLTYPE HackerContext::CopySubresourceRegion1(
 		ClearResourceRegionHashCache(pDstResource);
 	}
 	mOrigContext1->CopySubresourceRegion1(pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource, SrcSubresource, pSrcBox, CopyFlags);
+	InvalidateCollectorConstantBufferCache(pDstResource);
 }
 
 void STDMETHODCALLTYPE HackerContext::UpdateSubresource1(
@@ -3524,6 +3991,9 @@ void STDMETHODCALLTYPE HackerContext::UpdateSubresource1(
 
 	mOrigContext1->UpdateSubresource1(pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
 
+	if (DstSubresource == 0)
+		UpdateCollectorConstantBufferCache(pDstResource, pDstBox, pSrcData);
+
 	// TODO: Track resource hash updates
 }
 
@@ -3536,6 +4006,7 @@ void STDMETHODCALLTYPE HackerContext::DiscardResource(
 		ClearResourceRegionHashCache(pResource);
 	}
 	mOrigContext1->DiscardResource(pResource);
+	InvalidateCollectorConstantBufferCache(pResource);
 }
 
 void STDMETHODCALLTYPE HackerContext::DiscardView(

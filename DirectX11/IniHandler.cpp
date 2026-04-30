@@ -43,6 +43,7 @@ struct Section {
 };
 static Section CommandListSections[] = {
 	{L"TextureOverride", true},
+	{L"Collector", true},
 	{L"CommandList", true},
 	{L"Constants", false},
 	{L"Present", false},
@@ -3029,6 +3030,343 @@ static void ParseFastTextureOverrideSection()
 			D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1);
 }
 
+static bool parse_collector_cs_slot(const std::wstring &token, CollectorCSSlot *slot)
+{
+	wchar_t type;
+	UINT index;
+	int ret, len;
+	std::wstring lower = trim_wstring(token);
+
+	std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+	ret = swscanf_s(lower.c_str(), L"cs-%lc%u%n", &type, 1, &index, &len);
+	if (ret != 2 || len != lower.length())
+		return false;
+
+	if (type == L't') {
+		if (index >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+			return false;
+	} else if (type == L'u') {
+		if (index >= D3D11_PS_CS_UAV_REGISTER_COUNT)
+			return false;
+	} else {
+		return false;
+	}
+
+	*slot = CollectorCSSlot(type, index);
+	return true;
+}
+
+static bool parse_collector_cb_value(const std::wstring &token, CollectorCBValue *value)
+{
+	UINT slot, index;
+	int ret, len;
+	std::wstring lower = trim_wstring(token);
+
+	std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+	ret = swscanf_s(lower.c_str(), L"cs-cb%u[%u]%n", &slot, &index, &len);
+	if (ret != 2 || len != lower.length())
+		return false;
+	if (slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
+		return false;
+
+	*value = CollectorCBValue(slot, index);
+	return true;
+}
+
+static void watch_collector_slot(const CollectorCSSlot &slot)
+{
+	if (slot.type == L't')
+		append_unique_slot(&G->mCollectorCSSRVSlots, slot.slot);
+	else if (slot.type == L'u')
+		append_unique_slot(&G->mCollectorCSUAVSlots, slot.slot);
+}
+
+static void watch_collector_cb_slot(UINT slot)
+{
+	if (slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
+		append_unique_slot(&G->mCollectorCSCBSlots, slot);
+}
+
+static bool parse_collector_match_hash(const wchar_t *section, const std::wstring &key,
+		const std::wstring &val, CollectorRule *rule, bool *valid)
+{
+	wchar_t type;
+	UINT slot;
+	int ret, len;
+	uint32_t hash;
+	std::wstring lower_key = key;
+	std::wstring hash_token = trim_wstring(val);
+	CollectorMatchHash match;
+
+	std::transform(lower_key.begin(), lower_key.end(), lower_key.begin(), ::towlower);
+	ret = swscanf_s(lower_key.c_str(), L"match_cs_%lc%u_hash%n", &type, 1, &slot, &len);
+	if (ret != 2 || len != lower_key.length())
+		return false;
+
+	if (type == L't') {
+		if (slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+			goto invalid_slot;
+	} else if (type == L'u') {
+		if (slot >= D3D11_PS_CS_UAV_REGISTER_COUNT)
+			goto invalid_slot;
+	} else {
+		goto invalid_slot;
+	}
+
+	if (!parse_hex_uint32_token(hash_token, &hash)) {
+		IniWarningW(L"Invalid collector hash \"%ls\"\n - [%ls]\n", hash_token.c_str(), section);
+		*valid = false;
+		return true;
+	}
+
+	match.source = CollectorCSSlot(type, slot);
+	match.hash = hash;
+	rule->match_hashes.push_back(match);
+	watch_collector_slot(match.source);
+	return true;
+
+invalid_slot:
+	IniWarningW(L"Invalid collector match slot \"%ls\"\n - [%ls]\n", key.c_str(), section);
+	*valid = false;
+	return true;
+}
+
+static bool parse_collector_collect(const wchar_t *section, const std::wstring &val, CollectorRule *rule)
+{
+	std::wstring token_string = val;
+	std::vector<std::wstring> tokens = split_string(&token_string, L',');
+	std::wstring mode;
+
+	if (tokens.size() != 3) {
+		IniWarningW(L"Invalid collect syntax, expected: collect = write, cs-tN, cs-cbN[i]\n - [%ls]\n", section);
+		return false;
+	}
+
+	mode = trim_wstring(tokens[0]);
+	std::transform(mode.begin(), mode.end(), mode.begin(), ::towlower);
+	if (mode.compare(L"write")) {
+		IniWarningW(L"Invalid collect mode \"%ls\"; only write is supported\n - [%ls]\n", mode.c_str(), section);
+		return false;
+	}
+
+	if (!parse_collector_cs_slot(tokens[1], &rule->collect_source_slot) || rule->collect_source_slot.type != L't') {
+		IniWarningW(L"Invalid collect source \"%ls\"; expected cs-tN\n - [%ls]\n",
+				trim_wstring(tokens[1]).c_str(), section);
+		return false;
+	}
+	if (!parse_collector_cb_value(tokens[2], &rule->collect_key)) {
+		IniWarningW(L"Invalid collect key \"%ls\"; expected cs-cbN[i]\n - [%ls]\n",
+				trim_wstring(tokens[2]).c_str(), section);
+		return false;
+	}
+
+	watch_collector_slot(rule->collect_source_slot);
+	watch_collector_cb_slot(rule->collect_key.slot);
+	return true;
+}
+
+static bool parse_collector_post_collect(const wchar_t *section, const std::wstring &val,
+		const std::wstring *ini_namespace, CollectorRule *rule)
+{
+	std::wstring token_string = val;
+	std::vector<std::wstring> tokens = split_string(&token_string, L',');
+	std::wstring mode;
+	std::wstring resource_token;
+	ResourceCopyTarget atlas;
+
+	if (tokens.size() != 2) {
+		IniWarningW(L"Invalid post collect syntax, expected: post collect = build, ResourceXXX\n - [%ls]\n", section);
+		return false;
+	}
+
+	mode = trim_wstring(tokens[0]);
+	std::transform(mode.begin(), mode.end(), mode.begin(), ::towlower);
+	if (mode.compare(L"build")) {
+		IniWarningW(L"Invalid post collect mode \"%ls\"; only build is supported\n - [%ls]\n", mode.c_str(), section);
+		return false;
+	}
+
+	resource_token = trim_wstring(tokens[1]);
+	std::transform(resource_token.begin(), resource_token.end(), resource_token.begin(), ::towlower);
+	if (!atlas.ParseTarget(resource_token.c_str(), false, ini_namespace) ||
+			atlas.type != ResourceCopyTargetType::CUSTOM_RESOURCE) {
+		IniWarningW(L"Invalid BoneAtlas resource \"%ls\"\n - [%ls]\n", trim_wstring(tokens[1]).c_str(), section);
+		return false;
+	}
+
+	rule->atlas_resource = atlas.custom_resource;
+	return true;
+}
+
+static bool parse_collector_if_conditions(const wchar_t *section, const std::wstring &raw_line,
+		std::vector<CollectorCBCondition> *conditions)
+{
+	std::wstring line = trim_wstring(raw_line);
+	std::wstring condition_string;
+	std::vector<std::wstring> tokens;
+	CollectorCBCondition condition;
+	UINT cb_slot, cb_index, value;
+	int ret, len;
+
+	if (line.length() < 3 || _wcsnicmp(line.c_str(), L"if ", 3))
+		return false;
+
+	condition_string = trim_wstring(line.substr(3));
+	for (size_t start = 0;;) {
+		size_t end = condition_string.find(L"&&", start);
+		if (end == std::wstring::npos) {
+			tokens.push_back(condition_string.substr(start));
+			break;
+		}
+		tokens.push_back(condition_string.substr(start, end - start));
+		start = end + 2;
+	}
+	for (auto &raw_token : tokens) {
+		std::wstring token = trim_wstring(raw_token);
+		std::transform(token.begin(), token.end(), token.begin(), ::towlower);
+		ret = swscanf_s(token.c_str(), L"cs-cb%u[%u] == %u%n", &cb_slot, &cb_index, &value, &len);
+		if (ret != 3 || (size_t)len != token.length() ||
+				cb_slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) {
+			IniWarningW(L"Invalid collector if condition \"%ls\"\n - [%ls]\n",
+					trim_wstring(raw_token).c_str(), section);
+			conditions->clear();
+			return false;
+		}
+
+		condition.source = CollectorCBValue(cb_slot, cb_index);
+		condition.value = value;
+		conditions->push_back(condition);
+		watch_collector_cb_slot(cb_slot);
+	}
+
+	return true;
+}
+
+static void clear_collector_rule_runtime(CollectorRule *rule)
+{
+	for (auto &group_it : rule->groups) {
+		CollectorGroup &group = group_it.second;
+		for (auto &record_it : group.records) {
+			if (record_it.second.source)
+				record_it.second.source->Release();
+		}
+		if (group.group_resource)
+			group.group_resource->Release();
+	}
+	rule->groups.clear();
+}
+
+static void ParseCollectorSections()
+{
+	IniSections::iterator lower, upper, i;
+	wstring prefix(L"Collector");
+	const wchar_t *id;
+
+	for (auto &collector : G->mCollectors)
+		clear_collector_rule_runtime(&collector);
+	G->mCollectors.clear();
+	G->mCollectorCSSRVSlots.clear();
+	G->mCollectorCSUAVSlots.clear();
+	G->mCollectorCSCBSlots.clear();
+
+	lower = ini_sections.lower_bound(prefix);
+	upper = prefix_upper_bound(ini_sections, prefix);
+
+	for (i = lower; i != upper; i++) {
+		CollectorRule rule;
+		bool in_if = false;
+		bool valid = true;
+
+		id = i->first.c_str();
+		LogInfo("[%S]\n", id);
+		rule.ini_section = id;
+
+		for (auto &line : i->second.kv_vec) {
+			std::wstring key = trim_wstring(line.first);
+			std::wstring key_lower = key;
+			std::wstring raw_lower = trim_wstring(line.raw_line);
+			std::transform(key_lower.begin(), key_lower.end(), key_lower.begin(), ::towlower);
+			std::transform(raw_lower.begin(), raw_lower.end(), raw_lower.begin(), ::towlower);
+
+			if (!raw_lower.compare(L"endif")) {
+				in_if = false;
+				continue;
+			}
+			if (parse_collector_if_conditions(id, line.raw_line, &rule.post_conditions)) {
+				in_if = true;
+				continue;
+			}
+
+			if (key.empty()) {
+				IniWarningW(L"Unsupported collector line \"%ls\"\n - [%ls]\n", line.raw_line.c_str(), id);
+				valid = false;
+				continue;
+			}
+
+			if (!key_lower.compare(L"group")) {
+				if (!parse_collector_cs_slot(line.second, &rule.group_slot)) {
+					IniWarningW(L"Invalid collector group \"%ls\"\n - [%ls]\n", line.second.c_str(), id);
+					valid = false;
+				} else {
+					watch_collector_slot(rule.group_slot);
+				}
+				continue;
+			}
+
+			if (!key_lower.compare(L"collect") || !key_lower.compare(L"pre collect")) {
+				valid = parse_collector_collect(id, line.second, &rule) && valid;
+				continue;
+			}
+
+			if (!key_lower.compare(L"post collect")) {
+				if (!in_if)
+					IniWarningW(L"post collect outside collector if block\n - [%ls]\n", id);
+				valid = parse_collector_post_collect(id, line.second, &line.ini_namespace, &rule) && valid;
+				continue;
+			}
+
+			if (!key_lower.compare(L"post run")) {
+				std::wstring val = line.second;
+				if (!in_if)
+					IniWarningW(L"post run outside collector if block\n - [%ls]\n", id);
+				if (!ParseRunExplicitCommandList(id, L"post run", &val,
+							&rule.post_command_list, NULL, NULL, &line.ini_namespace)) {
+					IniWarningW(L"Invalid collector post run target \"%ls\"\n - [%ls]\n", line.second.c_str(), id);
+					valid = false;
+				}
+				continue;
+			}
+
+			if (parse_collector_match_hash(id, key, line.second, &rule, &valid))
+				continue;
+
+			IniWarningW(L"Unsupported collector key \"%ls\"\n - [%ls]\n", key.c_str(), id);
+			valid = false;
+		}
+
+		if (in_if) {
+			IniWarningW(L"Collector if block missing endif\n - [%ls]\n", id);
+			valid = false;
+		}
+		if (rule.match_hashes.empty() || !rule.group_slot.type || !rule.collect_source_slot.type ||
+				!rule.atlas_resource || rule.post_conditions.empty()) {
+			IniWarningW(L"Collector is incomplete and will be ignored\n - [%ls]\n", id);
+			valid = false;
+		}
+
+		rule.valid = valid;
+		if (valid)
+			G->mCollectors.push_back(rule);
+	}
+
+	std::sort(G->mCollectorCSSRVSlots.begin(), G->mCollectorCSSRVSlots.end());
+	std::sort(G->mCollectorCSUAVSlots.begin(), G->mCollectorCSUAVSlots.end());
+	std::sort(G->mCollectorCSCBSlots.begin(), G->mCollectorCSCBSlots.end());
+
+	for (auto &collector : G->mCollectors)
+		registered_command_lists.push_back(&collector.post_command_list);
+}
+
 static void parse_texture_override_common(const wchar_t *id, TextureOverride *override, bool register_command_lists)
 {
 	wchar_t setting[MAX_PATH];
@@ -4681,6 +5019,7 @@ void LoadConfigFile()
 	ParseShaderRegexSections();
 	ParseFastTextureOverrideSection();
 	ParseTextureOverrideSections();
+	ParseCollectorSections();
 
 	LogInfo("[Present]\n");
 	G->present_command_list.clear();

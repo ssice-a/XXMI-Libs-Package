@@ -274,6 +274,7 @@ struct ResourceHandleInfo
 	// I'm not positive about all the misc flags. For now, storing this
 	// copy is safer but wasteful.
 	union {
+		D3D11_BUFFER_DESC descBuf;
 		D3D11_TEXTURE2D_DESC desc2D;
 		D3D11_TEXTURE3D_DESC desc3D;
 	};

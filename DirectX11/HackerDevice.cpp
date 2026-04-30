@@ -2024,16 +2024,18 @@ STDMETHODIMP HackerDevice::CreateBuffer(THIS_
 	{
 		EnterCriticalSectionPretty(&G->mResourcesLock);
 			ResourceHandleInfo *handle_info = &G->mResources[*ppBuffer];
+			const D3D11_BUFFER_DESC *created_desc = pNewDesc ? pNewDesc : pDesc;
 			new ResourceReleaseTracker(*ppBuffer);
 			handle_info->type = D3D11_RESOURCE_DIMENSION_BUFFER;
 			handle_info->hash = hash;
 			handle_info->orig_hash = hash;
 			handle_info->data_hash = data_hash;
-
-			// XXX: This is only used for hash tracking, which we
-			// don't enable for buffers for performance reasons:
-			// if (pDesc)
-			//	memcpy(&handle_info->descBuf, pDesc, sizeof(D3D11_BUFFER_DESC));
+			if (created_desc)
+				memcpy(&handle_info->descBuf, created_desc, sizeof(D3D11_BUFFER_DESC));
+			if (!G->mCollectors.empty() && created_desc &&
+					(created_desc->BindFlags & D3D11_BIND_CONSTANT_BUFFER) &&
+					pInitialData && pInitialData->pSysMem)
+				handle_info->WriteDataCache(pInitialData->pSysMem, created_desc->ByteWidth);
 
 		LeaveCriticalSection(&G->mResourcesLock);
 		EnterCriticalSectionPretty(&G->mCriticalSection);
