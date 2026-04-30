@@ -178,6 +178,7 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 		DrawCallInfo *call_info,
 		ID3D11Resource **resource,
 		ID3D11View *view,
+		ResourceCopyTarget *this_target,
 		bool post)
 {
 	CommandListState state;
@@ -189,6 +190,7 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	state.call_info = call_info;
 	state.resource = resource;
 	state.view = view;
+	state.this_target = this_target;
 	state.post = post;
 
 	_RunCommandList(command_list, &state);
@@ -206,7 +208,22 @@ void RunCommandList(HackerDevice *mHackerDevice,
 		resource = (ID3D11Resource**)call_info->indirect_buffer;
 
 	RunCommandListComplete(mHackerDevice, mHackerContext, command_list,
-		call_info, resource, NULL, post);
+		call_info, resource, NULL, NULL, post);
+}
+
+void RunCommandListWithThisTarget(HackerDevice *mHackerDevice,
+		HackerContext *mHackerContext,
+		CommandList *command_list,
+		DrawCallInfo *call_info,
+		ResourceCopyTarget *this_target,
+		bool post)
+{
+	ID3D11Resource **resource = NULL;
+	if (call_info)
+		resource = (ID3D11Resource**)call_info->indirect_buffer;
+
+	RunCommandListComplete(mHackerDevice, mHackerContext, command_list,
+		call_info, resource, NULL, this_target, post);
 }
 
 void RunResourceCommandList(HackerDevice *mHackerDevice,
@@ -216,7 +233,7 @@ void RunResourceCommandList(HackerDevice *mHackerDevice,
 		bool post)
 {
 	RunCommandListComplete(mHackerDevice, mHackerContext, command_list,
-			NULL, resource, NULL, post);
+			NULL, resource, NULL, NULL, post);
 }
 
 void RunViewCommandList(HackerDevice *mHackerDevice,
@@ -231,7 +248,7 @@ void RunViewCommandList(HackerDevice *mHackerDevice,
 		view->GetResource(&res);
 
 	RunCommandListComplete(mHackerDevice, mHackerContext, command_list,
-			NULL, &res, view, post);
+			NULL, &res, view, NULL, post);
 
 	if (res)
 		res->Release();

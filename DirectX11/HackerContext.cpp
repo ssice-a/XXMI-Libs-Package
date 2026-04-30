@@ -74,6 +74,8 @@ HackerContext::HackerContext(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pCon
 	mCurrentIndexBuffer = 0;
 	memset(mCurrentVertexBuffersBindings, 0, sizeof(mCurrentVertexBuffersBindings));
 	memset(&mCurrentIndexBufferBinding, 0, sizeof(mCurrentIndexBufferBinding));
+	memset(mFastCurrentVSSRV, 0, sizeof(mFastCurrentVSSRV));
+	memset(mFastCurrentPSSRV, 0, sizeof(mFastCurrentPSSRV));
 	mCurrentVertexShader = 0;
 	mCurrentVertexShaderHandle = NULL;
 	mCurrentPixelShader = 0;
@@ -713,6 +715,253 @@ void HackerContext::DeferredShaderReplacementBeforeDispatch()
 		(mCurrentComputeShaderHandle, mCurrentComputeShader, L"cs");
 }
 
+void HackerContext::RunCommandListWithIBThis(CommandList *command_list, DrawCallInfo *call_info, bool post)
+{
+	ResourceCopyTarget ib_target;
+
+	ib_target.type = ResourceCopyTargetType::INDEX_BUFFER;
+	RunCommandListWithThisTarget(mHackerDevice, this, command_list, call_info, &ib_target, post);
+}
+
+void FastTextureMatchOperation::run(CommandListState *state)
+{
+	if (!state->mHackerContext)
+		return;
+
+	state->mHackerContext->ApplyFastTextureMatchCommand(stage, hash, &operation, state, ini_line.c_str());
+}
+
+void HackerContext::SyncFastTextureTrackedBinding(ResourceCopyTarget *dst)
+{
+	ID3D11Buffer *buffer = NULL;
+	ID3D11ShaderResourceView *srv = NULL;
+	UINT stride = 0;
+	UINT offset = 0;
+
+	switch (dst->type) {
+	case ResourceCopyTargetType::VERTEX_BUFFER:
+		if (dst->slot >= D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
+			return;
+		mOrigContext1->IAGetVertexBuffers(dst->slot, 1, &buffer, &stride, &offset);
+		mCurrentVertexBuffersBindings[dst->slot].buffer = buffer;
+		mCurrentVertexBuffersBindings[dst->slot].stride = stride;
+		mCurrentVertexBuffersBindings[dst->slot].offset = offset;
+		mCurrentVertexBuffersBindings[dst->slot].hash = 0;
+		mCurrentVertexBuffersBindings[dst->slot].hash_valid = false;
+		if (buffer)
+			buffer->Release();
+		break;
+	case ResourceCopyTargetType::SHADER_RESOURCE:
+		if (dst->slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+			return;
+		switch (dst->shader_type) {
+		case L'v':
+			mOrigContext1->VSGetShaderResources(dst->slot, 1, &srv);
+			TrackFastShaderResources(mFastCurrentVSSRV, dst->slot, 1, &srv);
+			if (srv)
+				srv->Release();
+			break;
+		case L'p':
+			mOrigContext1->PSGetShaderResources(dst->slot, 1, &srv);
+			TrackFastShaderResources(mFastCurrentPSSRV, dst->slot, 1, &srv);
+			if (srv)
+				srv->Release();
+			break;
+		default:
+			break;
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+void HackerContext::RunFastTextureResourceCopy(ResourceCopyOperation *operation, ResourceCopyTarget *dst, CommandListState *state)
+{
+	operation->dst = *dst;
+	operation->run(state);
+	SyncFastTextureTrackedBinding(dst);
+}
+
+bool HackerContext::GetFastVertexBufferHash(VertexBufferBinding *binding, uint32_t *hash)
+{
+	if (!binding->buffer)
+		return false;
+
+	if (!binding->hash_valid) {
+		EnterCriticalSectionPretty(&G->mCriticalSection);
+			binding->hash = GetResourceHash(binding->buffer);
+		LeaveCriticalSection(&G->mCriticalSection);
+		binding->hash_valid = true;
+	}
+
+	*hash = binding->hash;
+	return !!*hash;
+}
+
+bool HackerContext::GetFastShaderResourceHash(FastShaderResourceBinding *binding, uint32_t *hash)
+{
+	if (!binding->view)
+		return false;
+
+	if (!binding->resource) {
+		binding->view->GetResource(&binding->resource);
+		if (!binding->resource)
+			return false;
+		binding->resource->Release();
+	}
+
+	if (!binding->hash_valid) {
+		EnterCriticalSectionPretty(&G->mCriticalSection);
+			binding->hash = GetResourceHash(binding->resource);
+		LeaveCriticalSection(&G->mCriticalSection);
+		binding->hash_valid = true;
+	}
+
+	*hash = binding->hash;
+	return !!*hash;
+}
+
+void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, uint32_t match_hash,
+		ResourceCopyOperation *operation, CommandListState *state, const wchar_t *ini_line)
+{
+	ResourceCopyTarget dst;
+	std::vector<UINT> *slots = NULL;
+	CommandListState::FastTextureMatchSlotSnapshot *snapshot = NULL;
+	uint32_t hash;
+
+	switch (stage) {
+	case L'b':
+		slots = &G->mFastTextureMatchVBSlots;
+		snapshot = state->fast_match_vb_snapshot;
+		break;
+	case L'v':
+		slots = &G->mFastTextureMatchVSSlots;
+		snapshot = state->fast_match_vs_snapshot;
+		break;
+	case L'p':
+		slots = &G->mFastTextureMatchPSSlots;
+		snapshot = state->fast_match_ps_snapshot;
+		break;
+	default:
+		return;
+	}
+
+	for (UINT slot : *slots) {
+		if (stage == L'b') {
+			if (slot >= D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
+				continue;
+			if (!snapshot[slot].valid) {
+				snapshot[slot].hash = 0;
+				GetFastVertexBufferHash(&mCurrentVertexBuffersBindings[slot], &snapshot[slot].hash);
+				snapshot[slot].valid = true;
+			}
+		} else {
+			if (slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+				continue;
+			if (!snapshot[slot].valid) {
+				snapshot[slot].hash = 0;
+				if (stage == L'v')
+					GetFastShaderResourceHash(&mFastCurrentVSSRV[slot], &snapshot[slot].hash);
+				else
+					GetFastShaderResourceHash(&mFastCurrentPSSRV[slot], &snapshot[slot].hash);
+				snapshot[slot].valid = true;
+			}
+		}
+
+		hash = snapshot[slot].hash;
+		if (!hash || hash != match_hash)
+			continue;
+
+		dst = ResourceCopyTarget();
+		if (stage == L'b') {
+			dst.type = ResourceCopyTargetType::VERTEX_BUFFER;
+		} else {
+			dst.type = ResourceCopyTargetType::SHADER_RESOURCE;
+			dst.shader_type = stage;
+		}
+		dst.slot = slot;
+		RunFastTextureResourceCopy(operation, &dst, state);
+
+		if (G->analyse_frame && operation->src.custom_resource) {
+			if (stage == L'b')
+				FrameAnalysisLog("3DMigoto FastTextureOverride %S match vb%u hash=%08x -> [%S]\n",
+						ini_line, slot, hash, operation->src.custom_resource->name.c_str());
+			else
+				FrameAnalysisLog("3DMigoto FastTextureOverride %S match %lc%ls%u hash=%08x -> [%S]\n",
+						ini_line, stage, L"s-t", slot, hash, operation->src.custom_resource->name.c_str());
+		}
+	}
+}
+
+void HackerContext::TrackFastShaderResources(FastShaderResourceBinding *current_srvs, UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews)
+{
+	for (UINT i = 0; i < NumViews && StartSlot + i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++) {
+		if (ppShaderResourceViews)
+			current_srvs[StartSlot + i].view = ppShaderResourceViews[i];
+		else
+			current_srvs[StartSlot + i].view = NULL;
+		current_srvs[StartSlot + i].resource = NULL;
+		current_srvs[StartSlot + i].hash = 0;
+		current_srvs[StartSlot + i].hash_valid = false;
+	}
+}
+
+void HackerContext::ProcessFastTextureOverridesBeforeDraw(DrawContext &data)
+{
+	FastTextureOverrideDrawIndexedMap::iterator fast;
+	FastTextureOverrideFirstIndexMap::iterator first_index_fast;
+	FastTextureOverrideCandidateList::iterator candidate;
+	uint32_t ib_hash;
+
+	if (data.call_info.type != DrawCall::DrawIndexed)
+		return;
+
+	if (G->mFastTextureOverrideDrawIndexed.empty())
+		return;
+
+	fast = G->mFastTextureOverrideDrawIndexed.find(data.call_info.IndexCount);
+	if (fast == G->mFastTextureOverrideDrawIndexed.end())
+		return;
+
+	first_index_fast = fast->second.find(data.call_info.FirstIndex);
+	if (first_index_fast == fast->second.end())
+		return;
+
+	if (!mCurrentIndexBufferBinding.buffer) {
+		ID3D11Buffer *current_ib = NULL;
+		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+		UINT offset = 0;
+
+		mOrigContext1->IAGetIndexBuffer(&current_ib, &format, &offset);
+		if (!current_ib)
+			return;
+		mCurrentIndexBufferBinding.buffer = current_ib;
+		mCurrentIndexBufferBinding.format = format;
+		mCurrentIndexBufferBinding.offset = offset;
+		mCurrentIndexBufferBinding.is_explicit = false;
+		current_ib->Release();
+	}
+
+	EnterCriticalSectionPretty(&G->mCriticalSection);
+		ib_hash = GetResourceHash(mCurrentIndexBufferBinding.buffer);
+	LeaveCriticalSection(&G->mCriticalSection);
+	if (!ib_hash)
+		return;
+
+	for (candidate = first_index_fast->second.begin(); candidate != first_index_fast->second.end(); candidate++) {
+		if (candidate->hash != ib_hash)
+			continue;
+
+		if (!texture_override_matches_draw_info(candidate->texture_override, &data.call_info))
+			continue;
+
+		RunCommandListWithIBThis(&candidate->texture_override->command_list, &data.call_info, false);
+		if (!candidate->texture_override->post_command_list.commands.empty())
+			data.texture_override_post_commands.push_back(&candidate->texture_override->post_command_list);
+	}
+}
+
 
 void HackerContext::BeforeDraw(DrawContext &data)
 {
@@ -894,6 +1143,8 @@ void HackerContext::BeforeDraw(DrawContext &data)
 		}
 	}
 
+	ProcessFastTextureOverridesBeforeDraw(data);
+
 out_profile:
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
 		Profiling::end(&profiling_state, &Profiling::draw_overhead);
@@ -902,6 +1153,7 @@ out_profile:
 void HackerContext::AfterDraw(DrawContext &data)
 {
 	int i;
+	std::vector<CommandList*>::iterator post_command;
 	Profiling::State profiling_state;
 
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
@@ -909,6 +1161,12 @@ void HackerContext::AfterDraw(DrawContext &data)
 
 	if (data.call_info.skip)
 		Profiling::skipped_draw_calls++;
+
+	for (post_command = data.texture_override_post_commands.begin();
+			post_command != data.texture_override_post_commands.end();
+			post_command++) {
+		RunCommandListWithIBThis(*post_command, &data.call_info, true);
+	}
 
 	for (i = 0; i < 5; i++) {
 		if (data.post_commands[i]) {
@@ -1427,13 +1685,22 @@ STDMETHODIMP_(void) HackerContext::IASetVertexBuffers(THIS_
 
 	 // Store raw binding for current vertex buffers. Usage:
 	 // 1. For vertex buffer region hashes support in Shader Hunting Mode (to calculate region hash in BeforeDraw, with its draw context).
-	 if (G->track_region_hashes) {
+	 // 2. For fast TextureOverride static slot matching.
+	 if (G->track_region_hashes || !G->mFastTextureMatchVBSlots.empty()) {
 		 for (UINT i = StartSlot; (i < StartSlot + NumBuffers) && (i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT); i++) {
 			UINT idx = i - StartSlot;
 			if (ppVertexBuffers && ppVertexBuffers[idx]) {
 				mCurrentVertexBuffersBindings[i].buffer = ppVertexBuffers[idx];
 				mCurrentVertexBuffersBindings[i].offset = pOffsets ? pOffsets[idx] : 0;
 				mCurrentVertexBuffersBindings[i].stride = pStrides ? pStrides[idx] : 0;
+				mCurrentVertexBuffersBindings[i].hash = 0;
+				mCurrentVertexBuffersBindings[i].hash_valid = false;
+			} else {
+				mCurrentVertexBuffersBindings[i].buffer = NULL;
+				mCurrentVertexBuffersBindings[i].offset = 0;
+				mCurrentVertexBuffersBindings[i].stride = 0;
+				mCurrentVertexBuffersBindings[i].hash = 0;
+				mCurrentVertexBuffersBindings[i].hash_valid = false;
 			}
 		 }
 	 }
@@ -2914,6 +3181,8 @@ STDMETHODIMP_(void) HackerContext::PSSetShaderResources(THIS_
 	/* [annotation] */
 	__in_ecount(NumViews) ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
+	if (!G->mFastTextureMatchPSSlots.empty())
+		TrackFastShaderResources(mFastCurrentPSSRV, StartSlot, NumViews, ppShaderResourceViews);
 	SetShaderResources<&ID3D11DeviceContext::PSSetShaderResources>(StartSlot, NumViews, ppShaderResourceViews);
 }
 
@@ -2996,7 +3265,7 @@ STDMETHODIMP_(void) HackerContext::IASetIndexBuffer(THIS_
 	// Store raw binding for current index buffer. Usage:
 	// 1. For index buffer region hashes support in Shader Hunting Mode (to calculate region hash in BeforeDraw, with its draw context).
 	// 2. For implicit index buffer tracking (to call IASetIndexBuffer in BeforeDraw of next draws without IB explicitly set).
-	if (G->track_region_hashes || G->track_implicit_index_buffers) {
+	if (G->track_region_hashes || G->track_implicit_index_buffers || !G->mFastTextureOverrideDrawIndexed.empty()) {
 		mCurrentIndexBufferBinding.buffer = pIndexBuffer;
 		mCurrentIndexBufferBinding.format = Format;
 		mCurrentIndexBufferBinding.offset = Offset;
@@ -3051,6 +3320,8 @@ STDMETHODIMP_(void) HackerContext::VSSetShaderResources(THIS_
 	/* [annotation] */
 	__in_ecount(NumViews) ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
+	if (!G->mFastTextureMatchVSSlots.empty())
+		TrackFastShaderResources(mFastCurrentVSSRV, StartSlot, NumViews, ppShaderResourceViews);
 	SetShaderResources<&ID3D11DeviceContext::VSSetShaderResources>(StartSlot, NumViews, ppShaderResourceViews);
 }
 

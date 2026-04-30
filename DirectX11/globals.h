@@ -327,6 +327,18 @@ typedef std::unordered_map<ID3D11Resource *, ResourceHandleInfo> ResourceMap;
 // will sort it in the ini parser when we create the list.
 typedef std::vector<struct TextureOverride> TextureOverrideList;
 typedef std::unordered_map<uint32_t, TextureOverrideList> TextureOverrideMap;
+struct FastTextureOverrideCandidate {
+	uint32_t hash;
+	TextureOverride *texture_override;
+
+	FastTextureOverrideCandidate(uint32_t hash, TextureOverride *texture_override) :
+		hash(hash),
+		texture_override(texture_override)
+	{}
+};
+typedef std::vector<FastTextureOverrideCandidate> FastTextureOverrideCandidateList;
+typedef std::unordered_map<UINT, FastTextureOverrideCandidateList> FastTextureOverrideFirstIndexMap;
+typedef std::unordered_map<UINT, FastTextureOverrideFirstIndexMap> FastTextureOverrideDrawIndexedMap;
 
 // We use this when collecting resource info for ShaderUsage.txt to take a
 // snapshot of the resource handle, hash and original hash. We used to just
@@ -558,6 +570,10 @@ struct Globals
 	ShaderOverrideMap mShaderOverrideMap;
 	TextureOverrideMap mTextureOverrideMap;
 	FuzzyTextureOverrides mFuzzyTextureOverrides;
+	FastTextureOverrideDrawIndexedMap mFastTextureOverrideDrawIndexed;
+	std::vector<UINT> mFastTextureMatchVBSlots;
+	std::vector<UINT> mFastTextureMatchVSSlots;
+	std::vector<UINT> mFastTextureMatchPSSlots;
 
 	// Statistics
 	///////////////////////////////////////////////////////////////////////

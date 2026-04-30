@@ -7,6 +7,8 @@
 #include <fstream>
 #include <sstream>
 #include <memory>
+#include <cerrno>
+#include <cwctype>
 #include <pcre2.h>
 #include <codecvt>
 
@@ -70,6 +72,7 @@ static Section RegularSections[] = {
 	{L"System", false},
 	{L"Device", false},
 	{L"Rendering", false},
+	{L"FastTextureOverride", false},
 	{L"Loader", false},
 	{L"Profile", false},
 	{L"Stereo", false},
@@ -1887,6 +1890,9 @@ static bool ParseCommandListLine(const wchar_t *ini_section,
 	if (ParseCommandListVariableAssignment(ini_section, lhs, rhs, raw_line, command_list, pre_command_list, post_command_list, ini_namespace))
 		return true;
 
+	if (ParseCommandListFastTextureMatchCommand(ini_section, lhs, rhs, command_list, ini_namespace))
+		return true;
+
 	if (ParseCommandListResourceCopyDirective(ini_section, lhs, rhs, command_list, ini_namespace))
 		return true;
 
@@ -2853,6 +2859,176 @@ float GetConstantIniVariable(const wchar_t* section, const wchar_t* key, float d
 	return ret;
 }
 
+static std::wstring trim_wstring(const std::wstring &str)
+{
+	size_t first = str.find_first_not_of(L" \t\r\n");
+	size_t last;
+
+	if (first == std::wstring::npos)
+		return L"";
+
+	last = str.find_last_not_of(L" \t\r\n");
+	return str.substr(first, last - first + 1);
+}
+
+static bool parse_hex_uint32_token(const std::wstring &token, uint32_t *hash)
+{
+	wchar_t *end = NULL;
+	unsigned long value;
+
+	errno = 0;
+	value = wcstoul(token.c_str(), &end, 16);
+	if (errno || !end || *end)
+		return false;
+	if (value > 0xfffffffful)
+		return false;
+
+	*hash = (uint32_t)value;
+	return true;
+}
+
+bool ParseCommandListFastTextureMatchCommand(const wchar_t *section,
+		const wchar_t *key, wstring *val, CommandList *command_list,
+		const wstring *ini_namespace)
+{
+	std::vector<std::wstring> tokens;
+	std::wstring token_string;
+	std::wstring stage_token;
+	std::wstring hash_token;
+	std::wstring resource_token;
+	ResourceCopyTarget source;
+	ResourceCopyTarget dst;
+	FastTextureMatchOperation *operation;
+	D3D11_RESOURCE_MISC_FLAG misc_flags = (D3D11_RESOURCE_MISC_FLAG)0;
+	uint32_t hash;
+
+	if (wcscmp(key, L"match"))
+		return false;
+
+	token_string = *val;
+	tokens = split_string(&token_string, L',');
+	if (tokens.size() != 3) {
+		IniWarningW(L"Invalid match syntax, expected: match = stage, hash, Resource\n - [%ls]\n", section);
+		return true;
+	}
+
+	stage_token = trim_wstring(tokens[0]);
+	hash_token = trim_wstring(tokens[1]);
+	resource_token = trim_wstring(tokens[2]);
+
+	operation = new FastTextureMatchOperation();
+	if (!stage_token.compare(L"vb")) {
+		operation->stage = L'b';
+		dst.type = ResourceCopyTargetType::VERTEX_BUFFER;
+	} else if (!stage_token.compare(L"vs")) {
+		operation->stage = L'v';
+		dst.type = ResourceCopyTargetType::SHADER_RESOURCE;
+		dst.shader_type = L'v';
+	} else if (!stage_token.compare(L"ps")) {
+		operation->stage = L'p';
+		dst.type = ResourceCopyTargetType::SHADER_RESOURCE;
+		dst.shader_type = L'p';
+	} else {
+		IniWarningW(L"Invalid match stage \"%ls\"; supported stages are vb, vs, ps\n - [%ls]\n",
+				stage_token.c_str(), section);
+		goto bail;
+	}
+
+	if (!hash_token.compare(L"dynamic")) {
+		IniWarningW(L"Dynamic fast TextureOverride match is not implemented yet, ignoring line\n - [%ls]\n",
+				section);
+		goto bail;
+	}
+
+	if (!parse_hex_uint32_token(hash_token, &hash)) {
+		IniWarningW(L"Invalid match hash \"%ls\"\n - [%ls]\n", hash_token.c_str(), section);
+		goto bail;
+	}
+
+	if (!source.ParseTarget(resource_token.c_str(), true, ini_namespace)) {
+		IniWarningW(L"Invalid match resource \"%ls\"\n - [%ls]\n", resource_token.c_str(), section);
+		goto bail;
+	}
+
+	operation->hash = hash;
+	operation->operation.src = source;
+	operation->operation.options = ResourceCopyOptions::REFERENCE;
+	operation->ini_line = L"[" + wstring(section) + L"] match = " + *val;
+	operation->operation.ini_line = operation->ini_line;
+
+	if (source.type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
+		source.custom_resource->bind_flags = (D3D11_BIND_FLAG)
+			(source.custom_resource->bind_flags | dst.BindFlags(NULL, &misc_flags));
+		source.custom_resource->misc_flags = (D3D11_RESOURCE_MISC_FLAG)
+			(source.custom_resource->misc_flags | misc_flags);
+	}
+
+	command_list->commands.push_back(std::shared_ptr<CommandListCommand>(operation));
+	return true;
+
+bail:
+	delete operation;
+	return true;
+}
+
+static void append_unique_slot(std::vector<UINT> *slots, UINT slot)
+{
+	if (std::find(slots->begin(), slots->end(), slot) == slots->end())
+		slots->push_back(slot);
+}
+
+static void parse_fast_texture_slot_list(const wchar_t *key, std::vector<UINT> *slots, UINT max_slot)
+{
+	wchar_t setting[MAX_PATH];
+	std::vector<std::wstring> tokens;
+	std::wstring token;
+	UINT first, last;
+	int ret, len;
+
+	slots->clear();
+	if (!GetIniStringAndLog(L"FastTextureOverride", key, 0, setting, MAX_PATH))
+		return;
+
+	token = setting;
+	tokens = split_string(&token, L',');
+	for (auto &raw_token : tokens) {
+		token = trim_wstring(raw_token);
+		if (token.empty())
+			continue;
+
+		ret = swscanf_s(token.c_str(), L"%u-%u%n", &first, &last, &len);
+		if (ret == 2 && len == token.length()) {
+			if (first > last || last > max_slot) {
+				IniWarningW(L"Invalid %ls slot range: %ls\n", key, token.c_str());
+				continue;
+			}
+			for (UINT slot = first; slot <= last; slot++)
+				append_unique_slot(slots, slot);
+			continue;
+		}
+
+		ret = swscanf_s(token.c_str(), L"%u%n", &first, &len);
+		if (ret == 1 && len == token.length() && first <= max_slot) {
+			append_unique_slot(slots, first);
+			continue;
+		}
+
+		IniWarningW(L"Invalid %ls slot: %ls\n", key, token.c_str());
+	}
+
+	std::sort(slots->begin(), slots->end());
+}
+
+static void ParseFastTextureOverrideSection()
+{
+	parse_fast_texture_slot_list(L"match_vb_slots", &G->mFastTextureMatchVBSlots,
+			D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - 1);
+	parse_fast_texture_slot_list(L"match_vs_slots", &G->mFastTextureMatchVSSlots,
+			D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1);
+	parse_fast_texture_slot_list(L"match_ps_slots", &G->mFastTextureMatchPSSlots,
+			D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1);
+}
+
 static void parse_texture_override_common(const wchar_t *id, TextureOverride *override, bool register_command_lists)
 {
 	wchar_t setting[MAX_PATH];
@@ -3201,6 +3377,36 @@ static void update_byte_width_overrides(map<uint32_t, int>& max_byte_width_map)
 	}
 }
 
+static bool fuzzy_match_is_exact_uint(const FuzzyMatch &matcher, UINT *value)
+{
+	if (matcher.op != FuzzyMatchOp::EQUAL)
+		return false;
+	if (matcher.rhs_type1 != FuzzyMatchOperandType::VALUE)
+		return false;
+	if (matcher.rhs_type2 != FuzzyMatchOperandType::VALUE)
+		return false;
+	if (matcher.mask != 0xffffffffu)
+		return false;
+	if (matcher.numerator != 1 || matcher.denominator != 1)
+		return false;
+
+	*value = matcher.val;
+	return true;
+}
+
+static void register_fast_drawindexed_texture_override(uint32_t hash, TextureOverride *override)
+{
+	UINT index_count;
+	UINT first_index;
+
+	if (!fuzzy_match_is_exact_uint(override->match_index_count, &index_count))
+		return;
+	if (!fuzzy_match_is_exact_uint(override->match_first_index, &first_index))
+		return;
+
+	G->mFastTextureOverrideDrawIndexed[index_count][first_index].emplace_back(hash, override);
+}
+
 static void ParseTextureOverrideSections()
 {
 	IniSections::iterator lower, upper, i;
@@ -3217,6 +3423,7 @@ static void ParseTextureOverrideSections()
 
 	G->mTextureOverrideMap.clear();
 	G->mFuzzyTextureOverrides.clear();
+	G->mFastTextureOverrideDrawIndexed.clear();
 
 	lower = ini_sections.lower_bound(wstring(L"TextureOverride"));
 	upper = prefix_upper_bound(ini_sections, wstring(L"TextureOverride"));
@@ -3285,6 +3492,7 @@ static void ParseTextureOverrideSections()
 		for (TextureOverride &to : tolkv.second) {
 			registered_command_lists.push_back(&to.command_list);
 			registered_command_lists.push_back(&to.post_command_list);
+			register_fast_drawindexed_texture_override(tolkv.first, &to);
 		}
 	}
 	LeaveCriticalSection(&G->mCriticalSection);
@@ -4471,6 +4679,7 @@ void LoadConfigFile()
 
 	ParseShaderOverrideSections();
 	ParseShaderRegexSections();
+	ParseFastTextureOverrideSection();
 	ParseTextureOverrideSections();
 
 	LogInfo("[Present]\n");

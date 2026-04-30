@@ -35,6 +35,7 @@ struct DrawContext
 	ID3D11PixelShader *oldPixelShader;
 	ID3D11VertexShader *oldVertexShader;
 	CommandList *post_commands[5];
+	std::vector<CommandList*> texture_override_post_commands;
 	DrawCallInfo call_info;
 
 	DrawContext(DrawCall type,
@@ -123,6 +124,8 @@ private:
 		ID3D11Buffer* buffer;
 		UINT offset;
 		UINT stride;
+		uint32_t hash;
+		bool hash_valid;
 	} mCurrentVertexBuffersBindings[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
 	struct IndexBufferBinding {
 		ID3D11Buffer* buffer;
@@ -130,6 +133,13 @@ private:
 		DXGI_FORMAT format;
 		bool is_explicit;
 	} mCurrentIndexBufferBinding;
+	struct FastShaderResourceBinding {
+		ID3D11ShaderResourceView *view;
+		ID3D11Resource *resource;
+		uint32_t hash;
+		bool hash_valid;
+	} mFastCurrentVSSRV[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT],
+		mFastCurrentPSSRV[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
 	std::vector<ID3D11Resource *> mCurrentRenderTargets;
 	ID3D11Resource *mCurrentDepthTarget;
 	UINT mCurrentPSUAVStartSlot;
@@ -142,6 +152,13 @@ private:
 	// These private methods are utility routines for HackerContext.
 	void BeforeDraw(DrawContext &data);
 	void AfterDraw(DrawContext &data);
+	void ProcessFastTextureOverridesBeforeDraw(DrawContext &data);
+	void RunCommandListWithIBThis(CommandList *command_list, DrawCallInfo *call_info, bool post);
+	void RunFastTextureResourceCopy(ResourceCopyOperation *operation, ResourceCopyTarget *dst, CommandListState *state);
+	void SyncFastTextureTrackedBinding(ResourceCopyTarget *dst);
+	void TrackFastShaderResources(FastShaderResourceBinding *current_srvs, UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews);
+	bool GetFastShaderResourceHash(FastShaderResourceBinding *binding, uint32_t *hash);
+	bool GetFastVertexBufferHash(VertexBufferBinding *binding, uint32_t *hash);
 	bool BeforeDispatch(DispatchContext *context);
 	void AfterDispatch(DispatchContext *context);
 	template <class ID3D11Shader,
@@ -236,6 +253,9 @@ public:
 	virtual void FrameAnalysisTrigger(FrameAnalysisOptions new_options) {};
 	virtual void FrameAnalysisDump(ID3D11Resource *resource, FrameAnalysisOptions options,
 		const wchar_t *target, DXGI_FORMAT format, UINT stride, UINT offset) {};
+	void ApplyFastTextureMatchCommand(wchar_t stage, uint32_t match_hash,
+			ResourceCopyOperation *operation, CommandListState *state,
+			const wchar_t *ini_line);
 
 	// These are the shaders the game has set, which may be different from
 	// the ones we have bound to the pipeline:

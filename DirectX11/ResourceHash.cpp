@@ -1617,7 +1617,7 @@ bool FuzzyMatchResourceDesc::update_types_matched()
 	return matches_buffer || matches_tex1d || matches_tex2d || matches_tex3d;
 }
 
-static bool matches_draw_info(TextureOverride *tex_override, DrawCallInfo *call_info)
+bool texture_override_matches_draw_info(TextureOverride *tex_override, DrawCallInfo *call_info)
 {
 	if (!tex_override->has_draw_context_match)
 		return true;
@@ -1650,7 +1650,7 @@ void find_texture_override_for_hash(uint32_t hash, TextureOverrideMatches *match
 		return;
 
 	for (j = i->second.begin(); j != i->second.end(); j++) {
-		if (matches_draw_info(&(*j), call_info))
+		if (texture_override_matches_draw_info(&(*j), call_info))
 			matches->push_back(&(*j));
 	}
 }
@@ -1680,7 +1680,7 @@ static void find_texture_overrides_for_desc(const DescType *desc, TextureOverrid
 	FuzzyTextureOverrides::iterator i;
 
 	for (i = G->mFuzzyTextureOverrides.begin(); i != G->mFuzzyTextureOverrides.end(); i++) {
-		if ((*i)->matches(desc) && matches_draw_info((*i)->texture_override, call_info))
+		if ((*i)->matches(desc) && texture_override_matches_draw_info((*i)->texture_override, call_info))
 			matches->push_back((*i)->texture_override);
 	}
 }

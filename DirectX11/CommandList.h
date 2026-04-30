@@ -27,6 +27,16 @@ class ResourceCopyTarget;
 
 class CommandListState {
 public:
+	struct FastTextureMatchSlotSnapshot {
+		bool valid;
+		uint32_t hash;
+
+		FastTextureMatchSlotSnapshot() :
+			valid(false),
+			hash(0)
+		{}
+	};
+
 	HackerDevice *mHackerDevice;
 	HackerContext *mHackerContext;
 	ID3D11Device1 *mOrigDevice1;
@@ -49,6 +59,9 @@ public:
 	ResourceCopyTarget *this_target;
 	ID3D11Resource **resource;
 	ID3D11View *view;
+	FastTextureMatchSlotSnapshot fast_match_vb_snapshot[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
+	FastTextureMatchSlotSnapshot fast_match_vs_snapshot[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+	FastTextureMatchSlotSnapshot fast_match_ps_snapshot[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
 
 	// TODO: Cursor info and resources would be better off being cached
 	// somewhere that is updated at most once per frame rather than once
@@ -675,6 +688,20 @@ public:
 	void run(CommandListState*) override;
 };
 
+class FastTextureMatchOperation : public CommandListCommand {
+public:
+	wchar_t stage;
+	uint32_t hash;
+	ResourceCopyOperation operation;
+
+	FastTextureMatchOperation() :
+		stage(L'\0'),
+		hash(0)
+	{}
+
+	void run(CommandListState*) override;
+};
+
 class ResourceStagingOperation : public ResourceCopyOperation {
 public:
 	bool staging;
@@ -1188,6 +1215,11 @@ void RunCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list, DrawCallInfo *call_info,
 		bool post);
+void RunCommandListWithThisTarget(HackerDevice *mHackerDevice,
+		HackerContext *mHackerContext,
+		CommandList *command_list, DrawCallInfo *call_info,
+		ResourceCopyTarget *this_target,
+		bool post);
 void RunResourceCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list, ID3D11Resource **resource,
@@ -1215,6 +1247,9 @@ bool ParseCommandListIniParamOverride(const wchar_t *section,
 bool ParseCommandListVariableAssignment(const wchar_t *section,
 		const wchar_t *key, wstring *val, const wstring *raw_line,
 		CommandList *command_list, CommandList *pre_command_list, CommandList *post_command_list,
+		const wstring *ini_namespace);
+bool ParseCommandListFastTextureMatchCommand(const wchar_t *section,
+		const wchar_t *key, wstring *val, CommandList *command_list,
 		const wstring *ini_namespace);
 bool ParseCommandListResourceCopyDirective(const wchar_t *section,
 		const wchar_t *key, wstring *val, CommandList *command_list,

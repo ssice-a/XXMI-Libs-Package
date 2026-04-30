@@ -696,5 +696,6 @@ template <typename DescType>
 void find_texture_overrides(uint32_t hash, const DescType *desc, TextureOverrideMatches *matches, DrawCallInfo *call_info);
 void find_texture_overrides_for_resource(ID3D11Resource *resource, TextureOverrideMatches *matches, DrawCallInfo *call_info);
 void find_texture_override_for_hash(uint32_t hash, TextureOverrideMatches* matches, DrawCallInfo* call_info);
+bool texture_override_matches_draw_info(TextureOverride *tex_override, DrawCallInfo *call_info);
 
 void ClearRegionHashesGlobalCache();
