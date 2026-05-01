@@ -2104,6 +2104,7 @@ void HackerContext::ProcessCollectorsAfterDispatch(DispatchContext *context)
 		if (built && !action.collector->post_command_list.commands.empty()) {
 			bool was_paused = mCollectorPaused;
 			FastTextureRestoreContext *old_restore_context = mFastTextureRestoreContext;
+			FastTextureRestoreContext *restore_context = NULL;
 			bool old_dynamic_active = false;
 			UINT old_dynamic_slot = 0;
 			UINT dynamic_slot = 0;
@@ -2120,14 +2121,17 @@ void HackerContext::ProcessCollectorsAfterDispatch(DispatchContext *context)
 						dynamic_has_prev);
 				PushFastDynamicResourceSlot(dynamic_slot, &old_dynamic_active, &old_dynamic_slot);
 			}
-			if (G->mFastTextureAutoRestoreTouchedSlots)
-				mFastTextureRestoreContext = context;
+			if (G->mFastTextureAutoRestoreTouchedSlots) {
+				restore_context = new FastTextureRestoreContext();
+				mFastTextureRestoreContext = restore_context;
+			}
 			RunCommandList(mHackerDevice, this, &action.collector->post_command_list,
 					&context->call_info, true);
-			if (G->mFastTextureAutoRestoreTouchedSlots) {
-				RestoreFastTextureTouchedSlots(*context);
-				if (mFastTextureRestoreContext == context)
+			if (restore_context) {
+				RestoreFastTextureTouchedSlots(*restore_context);
+				if (mFastTextureRestoreContext == restore_context)
 					mFastTextureRestoreContext = old_restore_context;
+				delete restore_context;
 			}
 			if (!action.collector->dynamic_mappings.empty() && dynamic_slots_valid) {
 				PopFastDynamicResourceSlot(old_dynamic_active, old_dynamic_slot);
@@ -2189,8 +2193,13 @@ void HackerContext::ProcessFastTextureOverridesBeforeDraw(DrawContext &data)
 		if (!texture_override_matches_draw_info(candidate->texture_override, &data.call_info))
 			continue;
 
-		if (G->mFastTextureAutoRestoreTouchedSlots)
-			mFastTextureRestoreContext = &data;
+		if (G->mFastTextureAutoRestoreTouchedSlots) {
+			if (!data.fast_texture_restore_context) {
+				data.fast_texture_restore_context = new FastTextureRestoreContext();
+				data.old_fast_texture_restore_context = mFastTextureRestoreContext;
+			}
+			mFastTextureRestoreContext = data.fast_texture_restore_context;
+		}
 		RunCommandListWithIBThis(&candidate->texture_override->command_list, &data.call_info, false);
 		if (!candidate->texture_override->post_command_list.commands.empty())
 			data.texture_override_post_commands.push_back(&candidate->texture_override->post_command_list);
@@ -2397,15 +2406,20 @@ void HackerContext::AfterDraw(DrawContext &data)
 	if (data.call_info.skip)
 		Profiling::skipped_draw_calls++;
 
+	if (data.fast_texture_restore_context && G->mFastTextureAutoRestoreTouchedSlots)
+		mFastTextureRestoreContext = data.fast_texture_restore_context;
+
 	for (post_command = data.texture_override_post_commands.begin();
 			post_command != data.texture_override_post_commands.end();
 			post_command++) {
 		RunCommandListWithIBThis(*post_command, &data.call_info, true);
 	}
 
-	RestoreFastTextureTouchedSlots(data);
-	if (mFastTextureRestoreContext == &data)
-		mFastTextureRestoreContext = NULL;
+	if (data.fast_texture_restore_context) {
+		RestoreFastTextureTouchedSlots(*data.fast_texture_restore_context);
+		if (mFastTextureRestoreContext == data.fast_texture_restore_context)
+			mFastTextureRestoreContext = data.old_fast_texture_restore_context;
+	}
 
 	for (i = 0; i < 5; i++) {
 		if (data.post_commands[i]) {
@@ -4576,7 +4590,7 @@ STDMETHODIMP_(void) HackerContext::DrawIndexed(THIS_
 	/* [annotation] */
 	__in  INT BaseVertexLocation)
 {
-	DrawContext c = DrawContext(DrawCall::DrawIndexed, 0, IndexCount, 0, BaseVertexLocation, StartIndexLocation, 0, NULL, 0);
+	DrawContext c(DrawCall::DrawIndexed, 0, IndexCount, 0, BaseVertexLocation, StartIndexLocation, 0, NULL, 0);
 	BeforeDraw(c);
 
 	if (!c.call_info.skip)
@@ -4590,7 +4604,7 @@ STDMETHODIMP_(void) HackerContext::Draw(THIS_
 	/* [annotation] */
 	__in  UINT StartVertexLocation)
 {
-	DrawContext c = DrawContext(DrawCall::Draw, VertexCount, 0, 0, StartVertexLocation, 0, 0, NULL, 0);
+	DrawContext c(DrawCall::Draw, VertexCount, 0, 0, StartVertexLocation, 0, 0, NULL, 0);
 	BeforeDraw(c);
 
 	if (!c.call_info.skip)
@@ -4642,7 +4656,7 @@ STDMETHODIMP_(void) HackerContext::DrawIndexedInstanced(THIS_
 	/* [annotation] */
 	__in  UINT StartInstanceLocation)
 {
-	DrawContext c = DrawContext(DrawCall::DrawIndexedInstanced, 0, IndexCountPerInstance, InstanceCount, BaseVertexLocation, StartIndexLocation, StartInstanceLocation, NULL, 0);
+	DrawContext c(DrawCall::DrawIndexedInstanced, 0, IndexCountPerInstance, InstanceCount, BaseVertexLocation, StartIndexLocation, StartInstanceLocation, NULL, 0);
 	BeforeDraw(c);
 
 	if (!c.call_info.skip)
@@ -4661,7 +4675,7 @@ STDMETHODIMP_(void) HackerContext::DrawInstanced(THIS_
 	/* [annotation] */
 	__in  UINT StartInstanceLocation)
 {
-	DrawContext c = DrawContext(DrawCall::DrawInstanced, VertexCountPerInstance, 0, InstanceCount, StartVertexLocation, 0, StartInstanceLocation, NULL, 0);
+	DrawContext c(DrawCall::DrawInstanced, VertexCountPerInstance, 0, InstanceCount, StartVertexLocation, 0, StartInstanceLocation, NULL, 0);
 	BeforeDraw(c);
 
 	if (!c.call_info.skip)
@@ -4778,7 +4792,7 @@ STDMETHODIMP_(void) HackerContext::OMSetRenderTargetsAndUnorderedAccessViews(THI
 
 STDMETHODIMP_(void) HackerContext::DrawAuto(THIS)
 {
-	DrawContext c = DrawContext(DrawCall::DrawAuto, 0, 0, 0, 0, 0, 0, NULL, 0);
+	DrawContext c(DrawCall::DrawAuto, 0, 0, 0, 0, 0, 0, NULL, 0);
 	BeforeDraw(c);
 
 	if (!c.call_info.skip)
@@ -4792,7 +4806,7 @@ STDMETHODIMP_(void) HackerContext::DrawIndexedInstancedIndirect(THIS_
 	/* [annotation] */
 	__in  UINT AlignedByteOffsetForArgs)
 {
-	DrawContext c = DrawContext(DrawCall::DrawIndexedInstancedIndirect, 0, 0, 0, 0, 0, 0, &pBufferForArgs, AlignedByteOffsetForArgs);
+	DrawContext c(DrawCall::DrawIndexedInstancedIndirect, 0, 0, 0, 0, 0, 0, &pBufferForArgs, AlignedByteOffsetForArgs);
 	BeforeDraw(c);
 
 	if (!c.call_info.skip)
@@ -4806,7 +4820,7 @@ STDMETHODIMP_(void) HackerContext::DrawInstancedIndirect(THIS_
 	/* [annotation] */
 	__in  UINT AlignedByteOffsetForArgs)
 {
-	DrawContext c = DrawContext(DrawCall::DrawInstancedIndirect, 0, 0, 0, 0, 0, 0, &pBufferForArgs, AlignedByteOffsetForArgs);
+	DrawContext c(DrawCall::DrawInstancedIndirect, 0, 0, 0, 0, 0, 0, &pBufferForArgs, AlignedByteOffsetForArgs);
 	BeforeDraw(c);
 
 	if (!c.call_info.skip)

@@ -199,13 +199,15 @@ struct FastTextureRestoreContext
 	}
 };
 
-struct DrawContext : FastTextureRestoreContext
+struct DrawContext
 {
 	ID3D11PixelShader *oldPixelShader;
 	ID3D11VertexShader *oldVertexShader;
 	CommandList *post_commands[5];
 	std::vector<CommandList*> texture_override_post_commands;
 	DrawCallInfo call_info;
+	FastTextureRestoreContext *fast_texture_restore_context;
+	FastTextureRestoreContext *old_fast_texture_restore_context;
 
 	DrawContext(DrawCall type,
 			UINT VertexCount, UINT IndexCount, UINT InstanceCount,
@@ -214,13 +216,24 @@ struct DrawContext : FastTextureRestoreContext
 		oldVertexShader(NULL),
 		oldPixelShader(NULL),
 		call_info(type, VertexCount, IndexCount, InstanceCount, FirstVertex, FirstIndex, FirstInstance,
-				indirect_buffer, args_offset)
+				indirect_buffer, args_offset),
+		fast_texture_restore_context(NULL),
+		old_fast_texture_restore_context(NULL)
 	{
 		memset(post_commands, 0, sizeof(post_commands));
 	}
+
+	~DrawContext()
+	{
+		delete fast_texture_restore_context;
+	}
+
+private:
+	DrawContext(const DrawContext&);
+	DrawContext& operator=(const DrawContext&);
 };
 
-struct DispatchContext : FastTextureRestoreContext
+struct DispatchContext
 {
 	CommandList *post_commands;
 	DrawCallInfo call_info;
@@ -249,6 +262,10 @@ struct DispatchContext : FastTextureRestoreContext
 		post_commands(NULL),
 		call_info(DrawCall::DispatchIndirect, 0, 0, 0, 0, 0, 0, indirect_buffer, args_offset)
 	{}
+
+private:
+	DispatchContext(const DispatchContext&);
+	DispatchContext& operator=(const DispatchContext&);
 };
 
 

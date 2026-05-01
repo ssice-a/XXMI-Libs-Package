@@ -1,0 +1,226 @@
+# 异环 Fast Path 性能回归与优化计划
+
+本文档记录 2026-05-02 的固定视角 DLL 二分测试结论，以及后续源码优化方向。
+它不替代 `YihuanFastTextureOverrideDesign.md`，只约束性能回归修复阶段。
+
+## 测试结论
+
+测试条件：
+
+- 使用同一位置、同一视角。
+- `E:\yh\d3dx.ini` 中 `include_recursive = Mods`、`Core\NTMI`、`[FastTextureOverride]`
+  均处于注释状态。
+- `hunting = 0`，`track_region_hashes = 0`。
+- 性能截图以游戏内 Performance Monitor 的 FPS 为准。
+
+版本结果：
+
+| DLL | 对应提交 | FPS | 结论 |
+| --- | --- | ---: | --- |
+| `00_origin-master` | `99a79750` | 100.5 | 上游基线正常 |
+| `02_collector` | `589d1248` | 103.4 | Collector v1 本身无稳定回归 |
+| `02b_shadow-cache` | `72d2bc97` | 103.9 | CB shadow 本身无稳定回归 |
+| `03_dynamic-resource` | `d89fa303` | 75.6 | 第一处稳定回归 |
+| `04_auto-restore` | `bc88b2a4` | 60.4 | 第二处稳定回归 |
+| `05_prev-copy` | `6346ccd4` | 61.1 | prev-copy 不是本轮主要回归 |
+| `06_cs-auto-restore` | `9531df78` | 49.7 | 第三处稳定回归 |
+| `07_v1` | `7b4472f6` | 49.1 | 与 06 基本一致 |
+| `current` | `ec5237b3` | 49.3 | 与 06/07 基本一致 |
+
+因此三段稳定回归分别是：
+
+1. `72d2bc97 -> d89fa303`：动态资源区 / logical resource tracking。
+2. `d89fa303 -> bc88b2a4`：draw 侧自动恢复 touched slots。
+3. `6346ccd4 -> 9531df78`：Collector post run 的 CS 槽位自动恢复。
+
+## 第一回归：DrawContext 被 restore 状态膨胀
+
+`d89fa303` 引入：
+
+- `CustomResource::dynamic_slots` 与 `dynamic_instances`。
+- `ResourceCopyTarget::ActiveCustomResource()`。
+- `HackerContext::ResolveActiveCustomResource()`。
+- `mFastDynamicResourceMappings`。
+- `logical_hash` / `logical_resource` 跟踪。
+- `match = dynamic` 的槽位查找。
+- draw 侧 restore 状态：
+  - `fast_texture_restore_touched`
+  - `fast_texture_vb_restore[]`
+  - `fast_texture_vs_restore[]`
+  - `fast_texture_ps_restore[]`
+
+更精确的第一嫌疑不是动态资源本身，而是 `DrawContext` 在 `d89fa303` 开始携带 restore 槽位数组：
+
+- `72d2bc97` 的 `DrawContext` 只有 shader/post command/call_info 等旧状态。
+- `d89fa303` 的 `DrawContext` 增加了 VB/VS/PS restore 数组，并在析构时调用
+  `ClearFastTextureRestoreSlots()`。
+- 每个 `Draw` / `DrawIndexed` 都会创建一个栈上的 `DrawContext`。
+- 即使 ini 全关、`auto_restore_touched_slots` 没启用、没有任何 fast override 命中，也会付出
+  `DrawContext` 变大、缓存污染、析构逐槽 `Clear()` 的成本。
+
+这解释了为什么第一刀能在空 ini 固定视角下直接从约 103fps 掉到约 75fps：它不是 GPU copy，
+也不是 Performance Monitor 中某个显眼分类，而是每个 draw 都发生的 CPU 内存/对象生命周期成本。
+游戏每帧一千多个 draw 时，这类“小成本”会被放大成稳定 1/4 帧率损失。
+
+动态资源相关逻辑仍然是第二嫌疑，因为它也进入了部分公共路径：
+
+- `ResourceCopyTarget::GetResource()` / `BindFlags()` / `ResourceCopyOperation::run()` 即使普通
+  `Resource` 也要经过 `ActiveCustomResource()`。
+- `VertexBufferBinding` / `FastShaderResourceBinding` 增加 logical state，相关清理和同步更复杂。
+- `ResolveFastTextureSlotResource()` 会把槽位 resource pointer 作为动态匹配依据，这条路径必须只在
+  确实有 dynamic match 时可达。
+
+优化原则：
+
+- `DrawContext` / `DispatchContext` 默认必须保持轻量，不能因为可选 restore 功能膨胀所有 draw。
+- restore context 只能在明确需要自动恢复的作用域中懒创建。
+- 没有 `dynamic_slots`、没有 `match = dynamic/dynamic_prev`、没有 Collector dynamic mapping 时，动态资源系统必须是零成本。
+- 普通 `Resource` 和普通 hash match 不应调用 `ActiveCustomResource()`。
+- logical resource 只服务 dynamic match，不应污染普通 static hash match 的热路径。
+
+建议方案：
+
+0. 先拆 restore context：
+   - `DrawContext` 不再继承或内嵌 restore 槽位数组。
+   - `DispatchContext` 不再继承或内嵌 restore 槽位数组。
+   - `mFastTextureRestoreContext` 只在 `auto_restore_touched_slots = 1` 且已经进入 fast override /
+     collector post run 作用域时指向一个懒创建对象。
+   - 无命中、无自动恢复、空 ini 的 draw 路径不创建、不清理 restore 数组。
+1. 增加全局布尔：
+   - `G->mFastDynamicResourcesEnabled`
+   - `G->mFastDynamicMatchEnabled`
+   - `G->mFastDynamicPrevEnabled`
+2. 解析 ini 后根据实际内容一次性计算：
+   - 任意 `[Resource] dynamic_slots > 0` 才启用 dynamic resource。
+   - 任意 `match = *, dynamic, Resource` 才启用 dynamic match。
+   - 任意 `dynamic_prev_of` / `match = vs, dynamic_prev, Resource` 才启用 dynamic prev。
+3. `ResourceCopyTarget::ActiveCustomResource()` 先做超短路：
+   - 如果 `!G->mFastDynamicResourcesEnabled`，直接返回 `custom_resource`。
+   - 如果 `custom_resource->dynamic_slots <= 0`，直接返回 `custom_resource`。
+4. `ResourceCopyOperation::run()` 中只在目标 `Resource` 真的有 `dynamic_slots > 0` 时创建
+   `active_dst` 变体；普通资源保持旧逻辑。
+5. `mFastDynamicResourceMappings` 只在 collector dynamic mapping 存在时维护。
+6. `logical_resource` 只在 dynamic match 的 `RunFastTextureResourceCopy()` 中写入；普通 hash match
+   继续只写 logical hash 或完全不写 logical state。
+
+验收目标：
+
+- 在当前空 ini / 无 fast section 的测试场景中，`current` 应恢复到 `02b` 接近水平。
+- 如果只启用 static hash match，不启用 dynamic match，FPS 不应接近 `03` 的 75fps。
+- 如果只做 restore context 拆除就能让 FPS 大幅回升，说明第一刀主因已经确认；dynamic 冷路径作为第二步继续压榨。
+
+实施记录：
+
+- 2026-05-02：已先实施 restore context 懒作用域化。
+- `DrawContext` / `DispatchContext` 已不再继承 `FastTextureRestoreContext`。
+- draw 侧只在 fast TextureOverride 命中且 `auto_restore_touched_slots = 1` 时创建 restore scope。
+- collector post run 侧只在 post run 且 `auto_restore_touched_slots = 1` 时创建临时 restore scope。
+- Release x64 通过 MSBuild 构建，待游戏内空 ini 固定视角复测。
+
+## 第二回归：Draw 侧 Auto Restore 成本过高
+
+`bc88b2a4` 引入：
+
+- `BackupFastTextureTouchedTarget()`。
+- `BackupFastTextureTouchedSlot()`。
+- `RestoreFastTextureTouchedSlots()`。
+- `ResourceCopyTarget::SetResource()` 和 `ResourceCopyOperation::run()` 中自动调用 backup。
+
+核心风险：
+
+- `IAGetIndexBuffer`、`IAGetVertexBuffers`、`VSGetShaderResources`、`PSGetShaderResources`
+  都是 D3D immediate context 状态查询，频繁调用容易让 CPU/GPU pipeline 更难并行。
+- 当前 backup 被挂在通用 `SetResource()` / `ResourceCopyOperation::run()` 上，语义太宽。
+- 自动恢复应该是明确作用域能力，不应该成为所有 command list resource copy 的隐形成本。
+
+优化原则：
+
+- 默认关闭。
+- 只有在 fast override 命中或 Collector post run 的明确作用域内才允许 backup。
+- 只恢复实际 touched slots。
+- 用户显式写普通 `ps-t5 = ResourceT5` 时，不应因为全局开关让所有普通 copy 都进入 backup 检查。
+
+建议方案：
+
+1. 将 `mFastTextureRestoreContext` 拆成两个作用域：
+   - draw fast override restore scope。
+   - collector post restore scope。
+2. `ResourceCopyTarget::SetResource()` 不再无条件调用 `BackupFastTextureTouchedTarget()`。
+3. 改为在 fast action 执行器外层包装：
+   - 执行 `match = ...`、`ib = ...`、`vb = ...` 等会触碰 pipeline slot 的命令前，显式 backup。
+   - 纯 `ResourceA = copy ResourceB` 不触碰 pipeline slot，不 backup。
+4. 对 draw 侧自动恢复继续由 `[FastTextureOverride] auto_restore_touched_slots = 1` 控制。
+5. 如果后续保留普通 command list 自动恢复，应单独加更窄的开关，不复用 fast override 开关。
+
+验收目标：
+
+- `auto_restore_touched_slots = 0` 时，`04` 的回归不应出现。
+- `auto_restore_touched_slots = 1` 只在真正命中 fast override 时产生额外成本。
+
+## 第三回归：Collector CS Auto Restore 成本过高
+
+`9531df78` 引入 Collector post run 的 CS 槽位恢复：
+
+- `CSGetShaderResources`。
+- `CSGetUnorderedAccessViews`。
+- `CSGetConstantBuffers`。
+- post run 后对应 `CSSet*` 恢复。
+
+测试显示：
+
+- `05_prev-copy` 约 61fps。
+- `06_cs-auto-restore` 约 49.7fps。
+
+说明第三段回归主要来自 CS restore，而不是 prev-copy。
+
+优化原则：
+
+- Collector post run 的临时槽位应尽量不靠 `CSGet*` 查询恢复。
+- 能由我们自己的 shadow state 恢复的，不调用 D3D `Get`。
+- post run 使用的 CS 槽位应高度固定，最好由 collector/parser 预先知道。
+
+建议方案：
+
+1. Collector tracking 已维护 `mCollectorCurrentCSSRV` / `mCollectorCurrentCSUAV` / `mCollectorCurrentCSCB`：
+   - backup CS SRV/UAV/CB 时优先使用这些 shadow。
+   - 只有 shadow 缺失时才允许 fallback 到 `CSGet*`，并计入性能统计。
+2. Collector post command list 的 touched slots 应在解析期预扫描：
+   - `cs-tN = ...`
+   - `cs-uN = ...`
+   - `cs-cbN = ...`
+3. post run 进入前按 touched slot 列表从 shadow 复制备份，不做全量数组扫描，不调用 D3D Get。
+4. post run 结束后只恢复 touched slot。
+5. 如果某个 slot shadow 不可信，则给 warning 或跳过恢复，而不是默认 `CSGet*`。
+
+验收目标：
+
+- `06` 回到接近 `05_prev-copy`。
+- Collector post run 仍不污染原游戏后续 dispatch。
+
+## 后续性能边界
+
+完成上述三段后再评估：
+
+- command list interpreter 开销。
+- `Resource = copy UAV` 的 publish copy 次数。
+- dynamic match 槽位扫描是否需要预编译 action stream。
+- 是否需要把 `[FastTextureOverride]` 的 static/dynamic match 合并成一次槽位快照。
+
+暂不优先处理：
+
+- `prev-copy` full copy。测试显示它不是当前空 ini / 固定视角主要回归。
+- Collector CB shadow。`02b` 无回归。
+- Shader hash / texture hash。当前截图中这些类别开销不是主因。
+
+## 下一步执行顺序
+
+1. 先拆 `DrawContext` / `DispatchContext` 中的 restore context，让空 ini draw 热路径恢复轻量。
+2. 构建并复测当前 DLL 空 ini 固定视角。
+3. 修 dynamic resource 冷路径。
+4. 构建并复测 static-only / dynamic-disabled 场景。
+5. 修 draw auto restore 作用域。
+6. 构建并复测 `auto_restore_touched_slots = 0/1`。
+7. 修 Collector CS restore 使用 shadow 而非 `CSGet*`。
+8. 构建并复测完整 bohe ini。
+
+每一步只改一个回归源，避免多个优化混在一起导致无法判断收益。
