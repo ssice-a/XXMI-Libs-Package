@@ -82,6 +82,7 @@ HackerContext::HackerContext(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pCon
 	mCollectorPaused = false;
 	mFastDynamicResourceSlotActive = false;
 	mFastDynamicResourceSlot = 0;
+	mFastTextureRestoreContext = NULL;
 	mFastDynamicResourceMappingFrameNo = 0;
 	mCurrentVertexShader = 0;
 	mCurrentVertexShaderHandle = NULL;
@@ -805,9 +806,188 @@ void HackerContext::SyncFastTextureTrackedBinding(ResourceCopyTarget *dst, uint3
 void HackerContext::RunFastTextureResourceCopy(ResourceCopyOperation *operation, ResourceCopyTarget *dst,
 		CommandListState *state, uint32_t logical_hash, ID3D11Resource *logical_resource)
 {
+	BackupFastTextureTouchedTarget(dst);
+
 	operation->dst = *dst;
 	operation->run(state);
 	SyncFastTextureTrackedBinding(dst, logical_hash, logical_resource);
+}
+
+void HackerContext::BackupFastTextureTouchedTarget(ResourceCopyTarget *dst)
+{
+	if (!dst)
+		return;
+
+	switch (dst->type) {
+	case ResourceCopyTargetType::VERTEX_BUFFER:
+		BackupFastTextureTouchedSlot(L'b', dst->slot);
+		break;
+	case ResourceCopyTargetType::INDEX_BUFFER:
+		BackupFastTextureTouchedSlot(L'i', 0);
+		break;
+	case ResourceCopyTargetType::SHADER_RESOURCE:
+		if (dst->shader_type == L'v' || dst->shader_type == L'p')
+			BackupFastTextureTouchedSlot(dst->shader_type, dst->slot);
+		break;
+	default:
+		break;
+	}
+}
+
+void HackerContext::BackupFastTextureTouchedSlot(wchar_t stage, UINT slot)
+{
+	if (!G->mFastTextureAutoRestoreTouchedSlots || !mFastTextureRestoreContext)
+		return;
+
+	if (stage == L'i') {
+		ID3D11Buffer *buffer = NULL;
+		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+		UINT offset = 0;
+		FastTextureIBRestoreSlot &backup = mFastTextureRestoreContext->fast_texture_ib_restore;
+
+		if (backup.valid)
+			return;
+
+		mOrigContext1->IAGetIndexBuffer(&buffer, &format, &offset);
+		backup.valid = true;
+		backup.buffer = buffer;
+		backup.format = format;
+		backup.offset = offset;
+		backup.is_explicit = mCurrentIndexBufferBinding.is_explicit;
+		mFastTextureRestoreContext->fast_texture_restore_touched = true;
+		return;
+	}
+
+	if (stage == L'b') {
+		ID3D11Buffer *buffer = NULL;
+		UINT stride = 0, offset = 0;
+
+		if (slot >= D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
+			return;
+
+		FastTextureVBRestoreSlot &backup = mFastTextureRestoreContext->fast_texture_vb_restore[slot];
+		VertexBufferBinding &binding = mCurrentVertexBuffersBindings[slot];
+
+		if (backup.valid)
+			return;
+
+		mOrigContext1->IAGetVertexBuffers(slot, 1, &buffer, &stride, &offset);
+		backup.valid = true;
+		backup.buffer = buffer;
+		backup.stride = stride;
+		backup.offset = offset;
+		backup.hash = binding.hash;
+		backup.hash_valid = binding.hash_valid;
+		backup.logical_hash = binding.logical_hash;
+		backup.logical_hash_valid = binding.logical_hash_valid;
+		backup.logical_resource = binding.logical_resource;
+		backup.logical_resource_valid = binding.logical_resource_valid;
+		mFastTextureRestoreContext->fast_texture_restore_touched = true;
+		return;
+	}
+
+	if (stage == L'v' || stage == L'p') {
+		if (slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+			return;
+
+		FastTextureSRVRestoreSlot &backup = (stage == L'v') ?
+			mFastTextureRestoreContext->fast_texture_vs_restore[slot] :
+			mFastTextureRestoreContext->fast_texture_ps_restore[slot];
+		FastShaderResourceBinding &binding = (stage == L'v') ?
+			mFastCurrentVSSRV[slot] : mFastCurrentPSSRV[slot];
+		ID3D11ShaderResourceView *view = NULL;
+
+		if (backup.valid)
+			return;
+
+		if (stage == L'v')
+			mOrigContext1->VSGetShaderResources(slot, 1, &view);
+		else
+			mOrigContext1->PSGetShaderResources(slot, 1, &view);
+
+		backup.valid = true;
+		backup.view = view;
+		backup.resource = binding.resource;
+		backup.hash = binding.hash;
+		backup.hash_valid = binding.hash_valid;
+		backup.logical_hash = binding.logical_hash;
+		backup.logical_hash_valid = binding.logical_hash_valid;
+		backup.logical_resource = binding.logical_resource;
+		backup.logical_resource_valid = binding.logical_resource_valid;
+		mFastTextureRestoreContext->fast_texture_restore_touched = true;
+	}
+}
+
+void HackerContext::RestoreFastTextureTouchedSlots(DrawContext &data)
+{
+	if (!G->mFastTextureAutoRestoreTouchedSlots || !data.fast_texture_restore_touched)
+		return;
+
+	if (data.fast_texture_ib_restore.valid) {
+		ID3D11Buffer *buffer = data.fast_texture_ib_restore.buffer;
+
+		mOrigContext1->IASetIndexBuffer(buffer,
+				data.fast_texture_ib_restore.format,
+				data.fast_texture_ib_restore.offset);
+		mCurrentIndexBufferBinding.buffer = buffer;
+		mCurrentIndexBufferBinding.format = data.fast_texture_ib_restore.format;
+		mCurrentIndexBufferBinding.offset = data.fast_texture_ib_restore.offset;
+		mCurrentIndexBufferBinding.is_explicit = data.fast_texture_ib_restore.is_explicit;
+	}
+
+	for (UINT slot = 0; slot < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; slot++) {
+		FastTextureVBRestoreSlot &backup = data.fast_texture_vb_restore[slot];
+		ID3D11Buffer *buffer;
+
+		if (!backup.valid)
+			continue;
+
+		buffer = backup.buffer;
+		mOrigContext1->IASetVertexBuffers(slot, 1, &buffer, &backup.stride, &backup.offset);
+		mCurrentVertexBuffersBindings[slot].buffer = buffer;
+		mCurrentVertexBuffersBindings[slot].stride = backup.stride;
+		mCurrentVertexBuffersBindings[slot].offset = backup.offset;
+		mCurrentVertexBuffersBindings[slot].hash = backup.hash;
+		mCurrentVertexBuffersBindings[slot].hash_valid = backup.hash_valid;
+		mCurrentVertexBuffersBindings[slot].logical_hash = backup.logical_hash;
+		mCurrentVertexBuffersBindings[slot].logical_hash_valid = backup.logical_hash_valid;
+		mCurrentVertexBuffersBindings[slot].logical_resource = backup.logical_resource;
+		mCurrentVertexBuffersBindings[slot].logical_resource_valid = backup.logical_resource_valid;
+	}
+
+	for (UINT slot = 0; slot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; slot++) {
+		FastTextureSRVRestoreSlot &vs_backup = data.fast_texture_vs_restore[slot];
+		FastTextureSRVRestoreSlot &ps_backup = data.fast_texture_ps_restore[slot];
+		ID3D11ShaderResourceView *view;
+
+		if (vs_backup.valid) {
+			view = vs_backup.view;
+			mOrigContext1->VSSetShaderResources(slot, 1, &view);
+			mFastCurrentVSSRV[slot].view = view;
+			mFastCurrentVSSRV[slot].resource = vs_backup.resource;
+			mFastCurrentVSSRV[slot].hash = vs_backup.hash;
+			mFastCurrentVSSRV[slot].hash_valid = vs_backup.hash_valid;
+			mFastCurrentVSSRV[slot].logical_hash = vs_backup.logical_hash;
+			mFastCurrentVSSRV[slot].logical_hash_valid = vs_backup.logical_hash_valid;
+			mFastCurrentVSSRV[slot].logical_resource = vs_backup.logical_resource;
+			mFastCurrentVSSRV[slot].logical_resource_valid = vs_backup.logical_resource_valid;
+		}
+
+		if (ps_backup.valid) {
+			view = ps_backup.view;
+			mOrigContext1->PSSetShaderResources(slot, 1, &view);
+			mFastCurrentPSSRV[slot].view = view;
+			mFastCurrentPSSRV[slot].resource = ps_backup.resource;
+			mFastCurrentPSSRV[slot].hash = ps_backup.hash;
+			mFastCurrentPSSRV[slot].hash_valid = ps_backup.hash_valid;
+			mFastCurrentPSSRV[slot].logical_hash = ps_backup.logical_hash;
+			mFastCurrentPSSRV[slot].logical_hash_valid = ps_backup.logical_hash_valid;
+			mFastCurrentPSSRV[slot].logical_resource = ps_backup.logical_resource;
+			mFastCurrentPSSRV[slot].logical_resource_valid = ps_backup.logical_resource_valid;
+		}
+	}
+
+	data.ClearFastTextureRestoreSlots();
 }
 
 bool HackerContext::GetFastVertexBufferHash(VertexBufferBinding *binding, uint32_t *hash)
@@ -1604,6 +1784,8 @@ void HackerContext::ProcessFastTextureOverridesBeforeDraw(DrawContext &data)
 		if (!texture_override_matches_draw_info(candidate->texture_override, &data.call_info))
 			continue;
 
+		if (G->mFastTextureAutoRestoreTouchedSlots)
+			mFastTextureRestoreContext = &data;
 		RunCommandListWithIBThis(&candidate->texture_override->command_list, &data.call_info, false);
 		if (!candidate->texture_override->post_command_list.commands.empty())
 			data.texture_override_post_commands.push_back(&candidate->texture_override->post_command_list);
@@ -1815,6 +1997,10 @@ void HackerContext::AfterDraw(DrawContext &data)
 			post_command++) {
 		RunCommandListWithIBThis(*post_command, &data.call_info, true);
 	}
+
+	RestoreFastTextureTouchedSlots(data);
+	if (mFastTextureRestoreContext == &data)
+		mFastTextureRestoreContext = NULL;
 
 	for (i = 0; i < 5; i++) {
 		if (data.post_commands[i]) {

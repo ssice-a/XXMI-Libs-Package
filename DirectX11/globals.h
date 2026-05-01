@@ -679,6 +679,7 @@ struct Globals
 	std::vector<UINT> mFastTextureMatchVBSlots;
 	std::vector<UINT> mFastTextureMatchVSSlots;
 	std::vector<UINT> mFastTextureMatchPSSlots;
+	bool mFastTextureAutoRestoreTouchedSlots;
 	CollectorRules mCollectors;
 	std::vector<UINT> mCollectorCSSRVSlots;
 	std::vector<UINT> mCollectorCSUAVSlots;
@@ -779,6 +780,7 @@ struct Globals
 		shader_hash_type(ShaderHashType::FNV),
 		track_region_hashes(false),
 		track_implicit_index_buffers(false),
+		mFastTextureAutoRestoreTouchedSlots(false),
 		allow_buffer_resize(true),
 		texture_hash_version(0),
 		EXPORT_SHADERS(false),

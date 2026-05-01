@@ -336,7 +336,7 @@ starts =
 
 默认策略仍然是不自动保存/恢复被 `match` 或显式绑定改写的槽位。这样 frame analysis 能看到真实替换后的槽位状态，且命中路径没有额外 `Get*`、`AddRef/Release` 与批量恢复成本。
 
-后续增加可选恢复模式，由全局 ini 显式开启：
+已实现可选恢复模式，由全局 ini 显式开启：
 
 ```ini
 [FastTextureOverride]
@@ -347,10 +347,10 @@ auto_restore_touched_slots = 0
 
 - 默认值为 `0`，保持当前行为。
 - 开启后，只在 fast `TextureOverride` 已经命中的 draw 上生效；非候选 draw 没有额外成本。
-- 在 fast TextureOverride pre command list 执行前保存 touched slots。
+- `match` 实际写入 VB/VS/PS 槽位前保存该槽位的原始绑定。
 - 原 draw 或 `handling = skip` 后继续执行 fast TextureOverride post command list。
 - post command list 执行完后自动恢复 touched slots，然后再进入 ShaderOverride post。
-- touched slots 来自加载期解析出的显式槽位绑定、`match` 规则实际覆盖范围、`ib/vb/ps/vs/cs` 等白名单命令，不保存全管线状态。
+- 当前 touched slots 来自 fast TextureOverride 范围内实际写入的 `IB`、`VB`、`VS SRV`、`PS SRV` 槽位，包括 `match = vb/vs/ps, hash|dynamic, Resource` 和显式 `ib = ...` / `vb0 = ...` / `vs-tN = ...` / `ps-tN = ...`。不保存全管线状态，也不恢复未写入槽位。
 - 自动恢复只作为调试/兼容开关，不作为默认热路径。
 
 因此：
@@ -927,16 +927,11 @@ run = CommandList\NTMIv1\SkinFromBoundSlots
 
 还没有完成的关键能力：
 
-1. 可选 touched-slot 自动恢复。
-   - 用 `[FastTextureOverride] auto_restore_touched_slots = 1` 显式开启。
-   - 目标是替代手写 store/restore，但默认关闭。
-   - 恢复发生在 fast TextureOverride post command list 之后。
-
-2. TAA / previous position 的跨帧动态映射。
+1. TAA / previous position 的跨帧动态映射。
    - 当前 `dynamic` 解决的是本帧原游戏输出 resource pointer 到本帧动态输出 slot 的映射。
    - previous position 需要跨帧维护 original current -> mod previous 的关系，不能简单用当前帧 `cs-u1` 指针替代。
    - 需要后续设计 `dynamic_prev` 的真实语义，或监听游戏的 previous position copy/rotate 行为。
 
-3. 可选 fast action stream。
+2. 可选 fast action stream。
    - 当前命中后仍复用现有 CommandList 解释器。
    - 后续可以把 `match`、固定槽位绑定、draw、post run 等白名单 op 编译成更薄的 action stream。

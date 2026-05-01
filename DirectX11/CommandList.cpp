@@ -7536,6 +7536,9 @@ void ResourceCopyOperation::run(CommandListState *state)
 	if (dst.type == ResourceCopyTargetType::CUSTOM_RESOURCE)
 		active_dst.custom_resource = dst.ActiveCustomResource(state);
 
+	if (state && state->mHackerContext)
+		state->mHackerContext->BackupFastTextureTouchedTarget(&active_dst);
+
 	if (src.type == ResourceCopyTargetType::EMPTY) {
 		active_dst.SetResource(state, NULL, NULL, 0, 0, DXGI_FORMAT_UNKNOWN, 0);
 		return;

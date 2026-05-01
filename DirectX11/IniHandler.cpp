@@ -3038,6 +3038,8 @@ static void ParseFastTextureOverrideSection()
 			D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1);
 	parse_fast_texture_slot_list(L"match_ps_slots", &G->mFastTextureMatchPSSlots,
 			D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1);
+	G->mFastTextureAutoRestoreTouchedSlots =
+		GetIniBool(L"FastTextureOverride", L"auto_restore_touched_slots", false, NULL);
 }
 
 static bool parse_collector_cs_slot(const std::wstring &token, CollectorCSSlot *slot)

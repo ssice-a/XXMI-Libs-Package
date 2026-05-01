@@ -63,6 +63,30 @@ struct FastTextureVBRestoreSlot
 	}
 };
 
+struct FastTextureIBRestoreSlot
+{
+	bool valid;
+	ID3D11Buffer *buffer;
+	UINT offset;
+	DXGI_FORMAT format;
+	bool is_explicit;
+
+	FastTextureIBRestoreSlot() :
+		valid(false),
+		buffer(NULL),
+		offset(0),
+		format(DXGI_FORMAT_UNKNOWN),
+		is_explicit(false)
+	{}
+
+	void Clear()
+	{
+		if (buffer)
+			buffer->Release();
+		*this = FastTextureIBRestoreSlot();
+	}
+};
+
 struct FastTextureSRVRestoreSlot
 {
 	bool valid;
@@ -102,6 +126,7 @@ struct DrawContext
 	CommandList *post_commands[5];
 	std::vector<CommandList*> texture_override_post_commands;
 	bool fast_texture_restore_touched;
+	FastTextureIBRestoreSlot fast_texture_ib_restore;
 	FastTextureVBRestoreSlot fast_texture_vb_restore[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
 	FastTextureSRVRestoreSlot fast_texture_vs_restore[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
 	FastTextureSRVRestoreSlot fast_texture_ps_restore[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
@@ -127,6 +152,7 @@ struct DrawContext
 
 	void ClearFastTextureRestoreSlots()
 	{
+		fast_texture_ib_restore.Clear();
 		for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; i++)
 			fast_texture_vb_restore[i].Clear();
 		for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++) {
@@ -404,6 +430,7 @@ public:
 	virtual void FrameAnalysisDump(ID3D11Resource *resource, FrameAnalysisOptions options,
 		const wchar_t *target, DXGI_FORMAT format, UINT stride, UINT offset) {};
 	CustomResource *ResolveActiveCustomResource(CustomResource *resource);
+	void BackupFastTextureTouchedTarget(ResourceCopyTarget *dst);
 	void ApplyFastTextureMatchCommand(wchar_t stage, FastTextureMatchOperation::MatchKind kind,
 			uint32_t match_hash,
 			ResourceCopyOperation *operation, CommandListState *state,
