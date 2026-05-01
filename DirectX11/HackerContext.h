@@ -369,7 +369,8 @@ private:
 			ID3D11Resource *logical_resource);
 	void BackupFastTextureTouchedSlot(wchar_t stage, UINT slot);
 	void RestoreFastTextureTouchedSlots(FastTextureRestoreContext &data);
-	void TrackFastShaderResources(FastShaderResourceBinding *current_srvs, UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews);
+	void TrackFastShaderResources(FastShaderResourceBinding *current_srvs, std::vector<UINT> *tracked_slots,
+			UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews);
 	bool GetFastShaderResourceHash(FastShaderResourceBinding *binding, uint32_t *hash);
 	bool GetFastVertexBufferHash(VertexBufferBinding *binding, uint32_t *hash);
 	bool GetFastShaderResourceLogicalHash(FastShaderResourceBinding *binding, uint32_t *hash);

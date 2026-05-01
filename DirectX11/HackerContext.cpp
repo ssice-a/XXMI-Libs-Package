@@ -1324,6 +1324,31 @@ void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, FastTextureMatch
 		return;
 	}
 
+	if (G->analyse_frame && kind == FastTextureMatchOperation::MatchKind::DYNAMIC_PREV) {
+		if (stage == L'b') {
+			FrameAnalysisLog("3DMigoto FastTextureOverride dynamic_prev ignored for vb stage\n");
+			return;
+		}
+		if (!operation->src.custom_resource) {
+			FrameAnalysisLog("3DMigoto FastTextureOverride dynamic_prev skipped: no target resource\n");
+			return;
+		}
+		if (!state->fast_dynamic_vb_valid) {
+			FrameAnalysisLog("3DMigoto FastTextureOverride dynamic_prev skipped: no prior vb dynamic match\n");
+			return;
+		}
+		FrameAnalysisLog("3DMigoto FastTextureOverride dynamic_prev scan vb%u dyn_slot=%u hash=%08x vb=0x%p stage=%lc\n",
+				state->fast_dynamic_vb_slot, state->fast_dynamic_vb_dynamic_slot,
+				state->fast_dynamic_vb_hash, state->fast_dynamic_vb_resource, stage);
+	}
+
+	if (G->analyse_frame && kind == FastTextureMatchOperation::MatchKind::DYNAMIC &&
+			!operation->src.custom_resource) {
+		FrameAnalysisLog("3DMigoto FastTextureOverride dynamic skipped: no target resource stage=%lc\n",
+				stage);
+		return;
+	}
+
 	for (UINT slot : *slots) {
 		if (kind == FastTextureMatchOperation::MatchKind::DYNAMIC_PREV) {
 			if (stage == L'b')
@@ -1332,8 +1357,12 @@ void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, FastTextureMatch
 				continue;
 			if (slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
 				continue;
-			if (snapshot[slot].valid && !snapshot[slot].hash)
+			if (snapshot[slot].valid && !snapshot[slot].hash) {
+				if (G->analyse_frame)
+					FrameAnalysisLog("3DMigoto FastTextureOverride dynamic_prev skip stage=%lc slot=%u reason=overwritten\n",
+							stage, slot);
 				continue;
+			}
 			if (!snapshot[slot].valid) {
 				snapshot[slot].hash = 0;
 				if (stage == L'v')
@@ -1344,12 +1373,30 @@ void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, FastTextureMatch
 			}
 
 			hash = snapshot[slot].hash;
-			if (!hash || hash != state->fast_dynamic_vb_hash)
+			if (!hash) {
+				if (G->analyse_frame)
+					FrameAnalysisLog("3DMigoto FastTextureOverride dynamic_prev skip stage=%lc slot=%u reason=no_hash\n",
+							stage, slot);
 				continue;
-			if (!ResolveFastTextureSlotResource(stage, slot, &slot_resource))
+			}
+			if (hash != state->fast_dynamic_vb_hash) {
+				if (G->analyse_frame)
+					FrameAnalysisLog("3DMigoto FastTextureOverride dynamic_prev skip stage=%lc slot=%u reason=hash_mismatch hash=%08x vb_hash=%08x\n",
+							stage, slot, hash, state->fast_dynamic_vb_hash);
 				continue;
-			if (slot_resource == state->fast_dynamic_vb_resource)
+			}
+			if (!ResolveFastTextureSlotResource(stage, slot, &slot_resource)) {
+				if (G->analyse_frame)
+					FrameAnalysisLog("3DMigoto FastTextureOverride dynamic_prev skip stage=%lc slot=%u reason=no_resource hash=%08x\n",
+							stage, slot, hash);
 				continue;
+			}
+			if (slot_resource == state->fast_dynamic_vb_resource) {
+				if (G->analyse_frame)
+					FrameAnalysisLog("3DMigoto FastTextureOverride dynamic_prev skip stage=%lc slot=%u reason=same_as_vb source=0x%p\n",
+							stage, slot, slot_resource);
+				continue;
+			}
 
 			dst = ResourceCopyTarget();
 			dst.type = ResourceCopyTargetType::SHADER_RESOURCE;
@@ -1366,10 +1413,9 @@ void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, FastTextureMatch
 			snapshot[slot].hash = 0;
 
 			if (G->analyse_frame)
-				FrameAnalysisLog("3DMigoto FastTextureOverride %S match %lc%ls%u dynamic_prev slot=%u hash=%08x source=0x%p vb=0x%p -> [%S]\n",
-						ini_line, stage, L"s-t", slot, state->fast_dynamic_vb_dynamic_slot,
-						hash, slot_resource, state->fast_dynamic_vb_resource,
-						operation->src.custom_resource->name.c_str());
+				FrameAnalysisLog("3DMigoto FastTextureOverride match dynamic_prev stage=%lc slot=%u dyn_slot=%u hash=%08x source=0x%p vb=0x%p\n",
+						stage, slot, state->fast_dynamic_vb_dynamic_slot,
+						hash, slot_resource, state->fast_dynamic_vb_resource);
 			continue;
 		}
 
@@ -1377,14 +1423,41 @@ void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, FastTextureMatch
 			if (slot >= (UINT)(stage == L'b' ? D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT :
 						D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT))
 				continue;
-			if (snapshot[slot].valid && !snapshot[slot].hash)
+			if (snapshot[slot].valid && !snapshot[slot].hash) {
+				if (G->analyse_frame && operation->src.custom_resource) {
+					if (stage == L'b')
+						FrameAnalysisLog("3DMigoto FastTextureOverride dynamic skip stage=vb slot=%u reason=overwritten\n",
+								slot);
+					else
+						FrameAnalysisLog("3DMigoto FastTextureOverride dynamic skip stage=%lc slot=%u reason=overwritten\n",
+								stage, slot);
+				}
 				continue;
+			}
 			if (!operation->src.custom_resource)
 				continue;
-			if (!ResolveFastTextureSlotResource(stage, slot, &slot_resource))
+			if (!ResolveFastTextureSlotResource(stage, slot, &slot_resource)) {
+				if (G->analyse_frame) {
+					if (stage == L'b')
+						FrameAnalysisLog("3DMigoto FastTextureOverride dynamic skip stage=vb slot=%u reason=no_source\n",
+								slot);
+					else
+						FrameAnalysisLog("3DMigoto FastTextureOverride dynamic skip stage=%lc slot=%u reason=no_source\n",
+								stage, slot);
+				}
 				continue;
-			if (!FindFastDynamicResourceMapping(slot_resource, operation->src.custom_resource, &dynamic_slot))
+			}
+			if (!FindFastDynamicResourceMapping(slot_resource, operation->src.custom_resource, &dynamic_slot)) {
+				if (G->analyse_frame) {
+					if (stage == L'b')
+						FrameAnalysisLog("3DMigoto FastTextureOverride dynamic skip stage=vb slot=%u reason=no_mapping source=0x%p\n",
+								slot, slot_resource);
+					else
+						FrameAnalysisLog("3DMigoto FastTextureOverride dynamic skip stage=%lc slot=%u reason=no_mapping source=0x%p\n",
+								stage, slot, slot_resource);
+				}
 				continue;
+			}
 			if (stage == L'b') {
 				hash = 0;
 				GetFastVertexBufferLogicalHash(&mCurrentVertexBuffersBindings[slot], &hash);
@@ -1415,13 +1488,11 @@ void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, FastTextureMatch
 
 			if (G->analyse_frame && operation->src.custom_resource) {
 				if (stage == L'b')
-					FrameAnalysisLog("3DMigoto FastTextureOverride %S match vb%u dynamic slot=%u source=0x%p -> [%S]\n",
-							ini_line, slot, dynamic_slot, slot_resource,
-							operation->src.custom_resource->name.c_str());
+					FrameAnalysisLog("3DMigoto FastTextureOverride match dynamic stage=vb slot=%u dyn_slot=%u hash=%08x source=0x%p\n",
+							slot, dynamic_slot, hash, slot_resource);
 				else
-					FrameAnalysisLog("3DMigoto FastTextureOverride %S match %lc%ls%u dynamic slot=%u source=0x%p -> [%S]\n",
-							ini_line, stage, L"s-t", slot, dynamic_slot, slot_resource,
-							operation->src.custom_resource->name.c_str());
+					FrameAnalysisLog("3DMigoto FastTextureOverride match dynamic stage=%lc slot=%u dyn_slot=%u source=0x%p\n",
+							stage, slot, dynamic_slot, slot_resource);
 			}
 			continue;
 		}
@@ -1472,20 +1543,32 @@ void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, FastTextureMatch
 	}
 }
 
-void HackerContext::TrackFastShaderResources(FastShaderResourceBinding *current_srvs, UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews)
+void HackerContext::TrackFastShaderResources(FastShaderResourceBinding *current_srvs, std::vector<UINT> *tracked_slots,
+		UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
-	for (UINT i = 0; i < NumViews && StartSlot + i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++) {
+	if (!tracked_slots)
+		return;
+
+	for (UINT slot : *tracked_slots) {
+		ID3D11ShaderResourceView *new_view = NULL;
+		FastShaderResourceBinding *binding;
+
+		if (slot < StartSlot || slot >= StartSlot + NumViews ||
+				slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+			continue;
+
 		if (ppShaderResourceViews)
-			current_srvs[StartSlot + i].view = ppShaderResourceViews[i];
-		else
-			current_srvs[StartSlot + i].view = NULL;
-		current_srvs[StartSlot + i].resource = NULL;
-		current_srvs[StartSlot + i].hash = 0;
-		current_srvs[StartSlot + i].hash_valid = false;
-		current_srvs[StartSlot + i].logical_hash = 0;
-		current_srvs[StartSlot + i].logical_hash_valid = false;
-		current_srvs[StartSlot + i].logical_resource = NULL;
-		current_srvs[StartSlot + i].logical_resource_valid = false;
+			new_view = ppShaderResourceViews[slot - StartSlot];
+
+		binding = &current_srvs[slot];
+		binding->view = new_view;
+		binding->resource = NULL;
+		binding->hash = 0;
+		binding->hash_valid = false;
+		binding->logical_hash = 0;
+		binding->logical_hash_valid = false;
+		binding->logical_resource = NULL;
+		binding->logical_resource_valid = false;
 	}
 }
 
@@ -2693,19 +2776,20 @@ void UpdateResourceDataCacheFromMap(ID3D11Resource* pResource, const void* data,
 	//LogInfo("Unmap CacheBufferData size=%d, hash=%08lx, data_hash=%08lx, pResource=0x%p\n", size, info->hash, info->cached_data_hash, pResource);
 }
 
-static bool GetCollectorConstantBufferDesc(ID3D11Resource *resource, D3D11_BUFFER_DESC *desc)
+static ResourceHandleInfo *GetCollectorConstantBufferInfo(ID3D11Resource *resource, D3D11_BUFFER_DESC *desc)
 {
-	D3D11_RESOURCE_DIMENSION dim;
+	ResourceHandleInfo *info = NULL;
 
 	if (G->mCollectors.empty() || !resource || !desc)
-		return false;
+		return NULL;
 
-	resource->GetType(&dim);
-	if (dim != D3D11_RESOURCE_DIMENSION_BUFFER)
-		return false;
-
-	((ID3D11Buffer*)resource)->GetDesc(desc);
-	return !!(desc->BindFlags & D3D11_BIND_CONSTANT_BUFFER);
+	info = GetResourceHandleInfo(resource);
+	if (!info || info->type != D3D11_RESOURCE_DIMENSION_BUFFER)
+		return NULL;
+	memcpy(desc, &info->descBuf, sizeof(D3D11_BUFFER_DESC));
+	if (!(desc->BindFlags & D3D11_BIND_CONSTANT_BUFFER))
+		return NULL;
+	return info;
 }
 
 static void UpdateCollectorConstantBufferCache(ID3D11Resource *resource,
@@ -2716,7 +2800,10 @@ static void UpdateCollectorConstantBufferCache(ID3D11Resource *resource,
 	UINT offset = 0;
 	UINT size = 0;
 
-	if (!data || !GetCollectorConstantBufferDesc(resource, &desc))
+	if (!data)
+		return;
+	info = GetCollectorConstantBufferInfo(resource, &desc);
+	if (!info)
 		return;
 
 	if (box) {
@@ -2729,11 +2816,6 @@ static void UpdateCollectorConstantBufferCache(ID3D11Resource *resource,
 	}
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
-		info = GetResourceHandleInfo(resource);
-		if (!info) {
-			LeaveCriticalSection(&G->mCriticalSection);
-			return;
-		}
 		if (box) {
 			if (info->cached_data_valid)
 				info->WriteDataCacheRegion(data, size, offset);
@@ -2750,13 +2832,12 @@ static void InvalidateCollectorConstantBufferCache(ID3D11Resource *resource)
 	D3D11_BUFFER_DESC desc;
 	ResourceHandleInfo *info = NULL;
 
-	if (!GetCollectorConstantBufferDesc(resource, &desc))
+	info = GetCollectorConstantBufferInfo(resource, &desc);
+	if (!info)
 		return;
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
-		info = GetResourceHandleInfo(resource);
-		if (info)
-			info->ClearDataCache();
+		info->ClearDataCache();
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
@@ -4419,7 +4500,8 @@ STDMETHODIMP_(void) HackerContext::PSSetShaderResources(THIS_
 	__in_ecount(NumViews) ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
 	if (!G->mFastTextureMatchPSSlots.empty())
-		TrackFastShaderResources(mFastCurrentPSSRV, StartSlot, NumViews, ppShaderResourceViews);
+		TrackFastShaderResources(mFastCurrentPSSRV, &G->mFastTextureMatchPSSlots,
+				StartSlot, NumViews, ppShaderResourceViews);
 	SetShaderResources<&ID3D11DeviceContext::PSSetShaderResources>(StartSlot, NumViews, ppShaderResourceViews);
 }
 
@@ -4558,7 +4640,8 @@ STDMETHODIMP_(void) HackerContext::VSSetShaderResources(THIS_
 	__in_ecount(NumViews) ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
 	if (!G->mFastTextureMatchVSSlots.empty())
-		TrackFastShaderResources(mFastCurrentVSSRV, StartSlot, NumViews, ppShaderResourceViews);
+		TrackFastShaderResources(mFastCurrentVSSRV, &G->mFastTextureMatchVSSlots,
+				StartSlot, NumViews, ppShaderResourceViews);
 	SetShaderResources<&ID3D11DeviceContext::VSSetShaderResources>(StartSlot, NumViews, ppShaderResourceViews);
 }
 
