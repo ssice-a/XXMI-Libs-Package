@@ -56,7 +56,7 @@ checktextureoverride = ib
 
 ## 当前实现状态
 
-截至 2026-04-30，已经完成并通过游戏内帧分析验证的范围是：
+截至 2026-05-01，已经完成并通过游戏内帧分析验证的范围是：
 
 - `TextureOverride` 可以在 `DrawIndexed` 入口直接命中，不再需要
   `ShaderOverride + checktextureoverride = ib`。
@@ -69,9 +69,10 @@ checktextureoverride = ib
 - `match = stage, hash, Resource` 已实现为有序 command-list 命令，
   可在同一个 override 里与 `drawindexed = auto` / `draw = from_caller`
   交替出现。
-- 当前已实现的是静态 resource hash 匹配，以及 Collector v1 的
-  CS 收集 / CB shadow / BoneAtlas build / `post run` 触发。
-  `dynamic`、`DynamicBuffer`、动态输出映射和 fast action stream 仍属于后续阶段。
+- 当前已实现的是静态 resource hash 匹配、Collector v1 的
+  CS 收集 / CB shadow / BoneAtlas build / `post run` 触发，以及
+  `dynamic_slots` + `match = ..., dynamic, Resource` 的同帧动态输出映射。
+  fast action stream 和真正的跨帧 `dynamic_prev` 仍属于后续阶段。
 - 源码不自动恢复 `match` 改写过的槽位。需要恢复时由 ini 显式写
   store/restore command list；这样避免额外热路径开销，也让 frame analysis
   能看到真实替换后的槽位状态。
@@ -203,11 +204,14 @@ drawindexed = auto
 
 - 不同 `TextureOverride`、pre/post command list 之间不共享这份快照。
   若多次替换必须基于同一组原始槽位，应写在同一个 command list 执行链里。
-- 同一个槽位先进入 dynamic phase，再进入 static phase。dynamic 命中后该槽位结束，
-  不再进入 static hash 检索。
-- `match` 语法负责声明该规则属于 `dynamic` 还是 `hash`，不靠 ini 书写顺序决定优先级。
+- 当前解释器仍按 command list 书写顺序执行；因此同一次 draw 前应先写 dynamic
+  `match`，再写 static hash `match`。
+- dynamic 命中后会把该槽位的本次快照标记为已处理，后续 static hash `match`
+  不会再次覆盖这个槽位。
+- 后续 fast action stream 可以把同一 draw 段编译成固定 dynamic phase -> static phase；
+  当前阶段不为通用 CommandList 解释器做跨命令重排。
 
-动态蒙皮输出是后续阶段目标，也必须显式写成 `match`，但不填写 hash：
+动态蒙皮输出必须显式写成 `match`，但不填写 hash：
 
 ```ini
 match = vb, dynamic, ResourceBoheOutPosition
@@ -224,7 +228,7 @@ original_u1 -> mod_u1
 ```
 
 draw 命中后，动态 `match` 只比较当前槽位底层 resource pointer 是否存在于对应
-DynamicBuffer 资源池的映射中：
+Resource 的 dynamic slot 映射中：
 
 ```text
 match = vs, dynamic, ResourceBoheOutNormal
@@ -252,9 +256,10 @@ match = vs, old_static_hash, ResourceA ; smart bind, binds whichever matched VS 
 为避免在每个 draw 或每次 `VSSetShaderResources` 上调用 `GetResource()`，
 fast path 维护当前槽位状态缓存：
 
-当前静态 `match` 阶段已经采用懒解析：Set hook 只记录指针并使 hash 失效；
+当前 `match` 阶段已经采用懒解析：Set hook 只记录指针并使 hash 失效；
 命中 draw 且 command list 实际执行到 `match` 行时，才解析需要的槽位。
-下面的 dynamic phase、map version 和 slotMask 是后续动态资源阶段的完整目标。
+dynamic `match` 只读取当前槽位的底层 resource pointer 并查询每帧动态映射表；
+static hash `match` 才读取完整 resource hash。
 
 ```text
 currentVB[slot]
@@ -287,23 +292,15 @@ if (newSrv != currentVSSRV[slot]) {
 这里不 `GetResource()`，不查 `G->mResources`，不计算 hash。只有目标
 `DrawIndexed` 命中后，才解析 dirty match slots：
 
-1. 对旧 slot 命中记录，从对应 match entry 的 `slotMask` 中清掉该 slot。
-2. VB 槽直接把当前 buffer pointer 当作底层 resource pointer 使用。
-3. VS/PS SRV 槽在目标 draw 命中后才对当前 view 调一次 `GetResource()`，得到底层 resource pointer。
-4. 先执行 dynamic phase：用底层 resource pointer 查询该 stage 所有 `dynamic` 资源池映射。
-5. dynamic 命中后更新对应 `entry.slotMask |= bit(slot)`，该槽位结束。
-6. dynamic 未命中时才进入 static phase：优先使用槽位缓存的 `logical_hash`；如果没有，
-   才用 resource 指针读取 `G->mResources[resource].hash`，并把它记录为该槽位的
-   `logical_hash`。
-7. 用 `logical_hash` 查询该 stage 的静态 match 表；命中后更新 `entry.slotMask |= bit(slot)`，
-   未命中则跳过。fast `match` 绑定 mod 资源时只改真实绑定，不清掉 `logical_hash`。
-   只有游戏原生 `Set*` 重新绑定该槽位时，`logical_hash` 才失效并等待下一次懒解析。
+1. VB 槽直接把当前 buffer pointer 当作底层 resource pointer 使用。
+2. VS/PS SRV 槽在目标 draw 命中后才对当前 view 调一次 `GetResource()`，得到底层 resource pointer。
+3. dynamic `match` 用底层 resource pointer 查询 `original -> dynamic slot` 映射，命中后绑定该 slot 的 Resource 实例，并把该槽位的本次快照 hash 置空，防止后续 static match 覆盖。
+4. dynamic 绑定后会保留该槽位的逻辑原游戏 resource pointer。同一帧后续 draw 如果继承了这个已替换槽位，dynamic match 仍按原游戏 pointer 查映射，而不是按 mod 输出 pointer 查。
+5. static hash `match` 优先使用槽位缓存的 `logical_hash`；如果没有，才用 resource 指针读取 `G->mResources[resource].hash`，并把它记录为该槽位的 `logical_hash`。
+6. fast `match` 绑定 mod 资源时只改真实绑定，不清掉 `logical_hash`。只有游戏原生 `Set*` 重新绑定该槽位时，`logical_hash` 和 logical resource pointer 才失效并等待下一次懒解析。
 
-之后执行绑定时只看每个 match entry 的 `slotMask`。这意味着非目标 draw 不查表。
-静态 hash 规则只在槽位 dirty 时重新解析；动态规则还要额外监听对应 DynamicBuffer
-映射表的 version。Collector 每次激活新的 original -> mod 映射时递增 version，
-目标 draw 发现 version 变化时，只重新评估受影响的动态 `match` 规则。VS/PS 槽位如果
-底层 resource pointer 已缓存，不重复 `GetResource()`；未缓存时才补一次。
+非目标 draw 不查表。静态 hash 规则只在目标 draw 实际执行到该 `match` 时解析；
+动态规则只查当前帧的 pointer map，不算 hash。
 
 ## Bit Layout Hint
 
@@ -337,26 +334,32 @@ starts =
 
 ## 槽位恢复策略
 
-fast `TextureOverride` 源码层不自动保存/恢复被 `match` 或显式绑定改写的槽位。
-恢复交给 ini 作者显式处理，例如在 override 前后调用自己的 store/restore command list。
+默认策略仍然是不自动保存/恢复被 `match` 或显式绑定改写的槽位。这样 frame analysis 能看到真实替换后的槽位状态，且命中路径没有额外 `Get*`、`AddRef/Release` 与批量恢复成本。
 
-固定原因：
+后续增加可选恢复模式，由全局 ini 显式开启：
 
-- 自动保存/恢复会在命中路径增加额外 `Get*`、`AddRef/Release` 与批量恢复调用，不符合性能优先级。
-- 自动恢复会让 frame analysis dump 看到恢复后的游戏原槽位，掩盖实际替换结果，调试更困难。
-- `match` 本质是一次有序槽位绑定命令，和 `ps-t7 = ResourceX` 一样，是否恢复应由 action
-  stream/ini 语义决定，而不是由底层偷偷回滚。
+```ini
+[FastTextureOverride]
+auto_restore_touched_slots = 0
+```
+
+语义固定为：
+
+- 默认值为 `0`，保持当前行为。
+- 开启后，只在 fast `TextureOverride` 已经命中的 draw 上生效；非候选 draw 没有额外成本。
+- 在 fast TextureOverride pre command list 执行前保存 touched slots。
+- 原 draw 或 `handling = skip` 后继续执行 fast TextureOverride post command list。
+- post command list 执行完后自动恢复 touched slots，然后再进入 ShaderOverride post。
+- touched slots 来自加载期解析出的显式槽位绑定、`match` 规则实际覆盖范围、`ib/vb/ps/vs/cs` 等白名单命令，不保存全管线状态。
+- 自动恢复只作为调试/兼容开关，不作为默认热路径。
 
 因此：
 
-- `match = ps, hash, ResourceX` 命中后，槽位保持为 `ResourceX`，直到游戏或 ini 后续改写它。
-- fast path 会为被 `match` 改写的 VB/VS/PS 槽位保留逻辑原始 hash。也就是说，
-  即使槽位当前真实资源已经是 `ResourceX`，后续命中的 fast `TextureOverride`
-  仍可用原游戏 hash 再次找到该槽位，直到游戏原生 `Set*` 调用重新绑定该槽位并刷新逻辑 hash。
+- `match = ps, hash, ResourceX` 命中后，在默认模式下槽位保持为 `ResourceX`，直到游戏或 ini 后续改写它。
+- 开启 `auto_restore_touched_slots = 1` 后，槽位只在当前 fast override 的 pre/draw/post 范围内保持替换，post 结束后恢复。
+- fast path 会为被 `match` 改写的 VB/VS/PS 槽位保留逻辑原始 hash。也就是说，即使槽位当前真实资源已经是 `ResourceX`，后续命中的 fast `TextureOverride` 仍可用原游戏 hash 再次找到该槽位，直到游戏原生 `Set*` 调用重新绑定该槽位并刷新逻辑 hash。
 - 若只想跳过原 draw，应使用 `handling = skip`。
-- 若需要临时 null 或临时替换，ini 必须显式保存并恢复对应槽位。
-- CustomShader 的 SRV/UAV 冲突保护仍可以在内部临时 null 并恢复，因为这是 D3D11
-  正确性保护，不是 TextureOverride 槽位语义恢复。
+- CustomShader 的 SRV/UAV 冲突保护仍可以在内部临时 null 并恢复，因为这是 D3D11 正确性保护，不是 TextureOverride 槽位语义恢复。
 
 ## CustomShader 读写冲突
 
@@ -422,7 +425,7 @@ OP_RESTORE_TOUCHED_STATE
 - `Collector*` section。
 - `match_cs_t*_hash` / `match_cs_u*_hash`。
 - `cs-cb0[n]` 这种常量缓冲区 uint 索引读取。
-- `[ResourceXXX] type = DynamicBuffer` 动态资源池。
+- `[ResourceXXX] dynamic_slots = N` 动态资源实例池。
 - `pre collect = write, ...` / `collect = write, ...`。
 - `post collect = build, ...`。
 - `Collector*` section 内的 `pre run` / `post run` 白名单 action。
@@ -452,23 +455,24 @@ OP_RESTORE_TOUCHED_STATE
    - 命中后立即绑定到当前实际槽位；不自动保存/恢复槽位。
    - 同一 hash 出现在多个配置槽位时，当前策略是全部替换。
 
-4. Dynamic match rule（下一步）
+4. Dynamic match rule（已完成当前帧 resource pointer 映射）
    - 解析 `match = vb/vs/ps, dynamic, Resource`。
-   - draw 命中后对槽位固定执行 dynamic phase，再执行 static hash phase。
-   - dynamic phase 按 original resource pointer 查询 Collector 动态输出映射，命中后该槽位结束。
-   - Collector 激活动态映射时递增 DynamicBuffer map version；version 变化时重新评估对应动态规则。
-   - static phase 只在 dynamic 未命中时执行，按底层 resource hash 匹配。
-   - 维护 `matchEntry.slotMask`，命中就绑定到实际槽位，没有就跳过。
+   - dynamic match 按 original resource pointer 查询 Collector 动态输出映射，命中后该槽位结束。
+   - 当前仍按 command list 书写顺序执行，所以同一 draw 前应先写 dynamic match，再写 static hash match。
+   - static hash match 按底层 resource hash 匹配。
+   - `dynamic_prev` 的跨帧 TAA 语义尚未完成。
 
 5. Fast action stream（后续极限性能阶段）
    - 将 fast TextureOverride 的白名单命令编译成 op 数组。
    - 支持显式槽位绑定、智能 hash 绑定、copy/reference、drawindexed、customshader dispatch。
    - `run = CommandList` 在加载期展开；不回退通用解释器。
 
-6. Explicit state restore helpers（可选后续）
-   - 源码不为 fast `TextureOverride` 自动恢复槽位。
-   - 若需要临时绑定，由 ini 使用显式 store/restore command list。
-   - 可优化现有 store/restore helpers 的成本，但不能把自动恢复放回热路径。
+6. Optional touched-slot auto restore（下一步候选）
+   - 解析 `[FastTextureOverride] auto_restore_touched_slots = 0/1`，默认关闭。
+   - 加载期为 fast TextureOverride command list 生成 touched slot masks。
+   - 命中 draw 后在 pre 前保存 touched slots，在 fast post 后恢复。
+   - 只保存/恢复实际 touched slots，不保存整条 D3D11 管线。
+   - 该功能是显式可选开关，不能影响 fast table 为空或 IndexCount 无候选的路径。
 
 7. CustomShader conflict guard
    - customshader op 执行前检查将要作为 UAV 写入的 resource。
@@ -491,14 +495,16 @@ OP_RESTORE_TOUCHED_STATE
    - BoneAtlas 按 `collect = write` 指定的 key 从小到大连续布局。
    - v1 只支持 Buffer -> Buffer `CopySubresourceRegion`，复制整个源 buffer。
 
-11. DynamicBuffer resources
-   - 扩展 `[ResourceXXX] type = DynamicBuffer`，支持 `like`、`count` 和显式 desc override。
-   - 在 collector post context 中将动态 Resource 名解析为当前分配的 pool slot。
-   - collector context 外绑定 DynamicBuffer 时 warning + no-op。
+11. Dynamic resource slots
+   - 不新增 `type = DynamicBuffer`；仍然复用普通 `[ResourceXXX]`。
+   - 通过 `dynamic_slots = N` 声明该 Resource 可以按 collector group 拆成 N 个运行时实例。
+   - 在 collector post context 中，普通 `ResourceXXX` 会自动解析到当前分配的 dynamic slot。
+   - 未进入 dynamic context 时，Resource 仍按普通固定资源语义工作。
 
 12. Dynamic output mapping
-   - post skin 成功写入动态输出后，再激活 original resource pointer 到动态输出的映射。
-   - 映射每帧清空，动态输出池固定大小，清空和激活都递增 map version。
+   - collector 结束段 build 成功后，为当前 group 分配 dynamic slot。
+   - 在 `post run` 前提交 original resource pointer 到 dynamic slot 的映射，避免 post run 改写 `cs-u*` 后丢失原游戏指针。
+   - 映射每帧清空，动态输出池固定大小，超过 `dynamic_slots` 后按环形复用。
    - draw 智能绑定固定先查 dynamic match，再查 static hash match。
 
 ## Collector 骨骼收集与 Palette 蒙皮
@@ -522,35 +528,30 @@ bone3 = packed >> 24
 `BoneAtlas` 是临时工作区，可以逐轮覆盖。每个 pose 轮次必须分配独立的动态输出
 `mod_u0/mod_u1`，至少保留到本帧后续 draw 完成。
 
-### 动态资源定义（后续阶段）
+### 动态资源定义
 
-动态输出仍然使用原版风格的 `[ResourceXXX]` section，不新增单独的动态资源 section。
-区别只在 `type`：
+动态输出仍然使用原版风格的 `[ResourceXXX]` section，不新增单独的动态资源 section，
+也不新增 `type = DynamicBuffer`。区别只在显式声明 `dynamic_slots`：
 
 ```ini
 [ResourceBoheOutNormal]
-type = DynamicBuffer
-like = cs-u0
-count = 16
-bind_flags = unordered_access shader_resource
+dynamic_slots = 16
+type = Buffer
+format = R16G16B16A16_SNORM
 
 [ResourceBoheOutPosition]
-type = DynamicBuffer
-like = cs-u1
-count = 16
-bind_flags = unordered_access shader_resource vertex_buffer
+dynamic_slots = 16
+type = Buffer
+stride = 12
 ```
 
 含义：
 
-- `type = DynamicBuffer` 表示该 Resource 名字代表一组运行时 buffer slot，而不是单个固定资源。
-- `count` 是同一帧最多保留的动态 pose 输出数量，耗尽时跳过当前 group 并记录 debug warning。
-- `like = cs-u0` / `like = cs-u1` 表示在 collector post context 中参考当前原游戏输出资源的 desc 创建兼容 buffer。
+- `dynamic_slots = 16` 表示这个 Resource 在 collector post context 内可以解析成 16 个运行时实例。
+- 动态实例懒创建，并复用该 Resource 自身的 desc/format/stride/override 配置。
+- collector 每个 group build 成功后分配一个 slot；post skin 写入该 slot，draw 侧按原游戏 resource pointer 找回同一个 slot。
 - 普通静态资源继续使用原版 `[ResourceXXX]`，不需要声明动态语义。
-- 动态资源在 collector post context 外被绑定时，第一版直接 warning + no-op，不能退化成某个默认 slot。
-
-普通静态资源大多不需要显式 `bind_flags`，但动态输出通常同时承担 UAV 写入、SRV 读取和
-VB 绑定等用途，因此建议显式声明需要的 flags。
+- 未进入 collector dynamic context 时，Resource 仍按普通固定资源语义工作。
 
 ### CS 过滤入口
 
@@ -567,7 +568,7 @@ match_cs_u0_hash = 52a23f59
 collect = write, cs-t0, cs-cb0[1]
 
 if cs-cb0[1] == 50316 && cs-cb0[2] == 8666
-    post collect = build, ResourceBoheBoneAtlas
+    post collect = build, ResourceBoheBoneAtlas, cs-u1:ResourceBoheOutPosition, cs-u0:ResourceBoheOutNormal
     post run = CommandList_BoheSkinPost
 endif
 ```
@@ -581,7 +582,7 @@ endif
 - `cs-cb0[1]` 作为 segment key，`collect = write` 是 keyed overwrite。
 - `cs-cb0[1]` 与 `cs-cb0[2]` 的组合判断当前 dispatch 是否为这一轮结束段。
 - `collect` 在原 Dispatch 前执行，`post collect` / `post run` 在原 Dispatch 后执行。
-- v1 的 `post collect` 只接受 `build, ResourceXXX`，不在此阶段建立动态输出映射。
+- `post collect = build, Atlas, cs-uN:ResourceXXX...` 在 build 成功后为当前 group 分配 dynamic slot，并建立原游戏输出 resource pointer 到动态输出 Resource slot 的映射。
 
 `Collector*` 是异环 fast path 新增 section，不是原版 `ShaderOverride`，
 也不是普通 `CommandList`。加载阶段应把这些声明编译成 native collector rule。
@@ -606,7 +607,7 @@ collect = 功能, 参数...
 ```ini
 collect = write, cs-t0, cs-cb0[0]
 pre collect = write, cs-t0, cs-cb0[0]
-post collect = build, ResourceBoheBoneAtlas
+post collect = build, ResourceBoheBoneAtlas, cs-u1:ResourceBoheOutPosition, cs-u0:ResourceBoheOutNormal
 ```
 
 含义：
@@ -622,14 +623,14 @@ post collect = build, ResourceBoheBoneAtlas
 结束段后执行：
 
 ```ini
-post collect = build, ResourceBoheBoneAtlas
+post collect = build, ResourceBoheBoneAtlas, cs-u1:ResourceBoheOutPosition, cs-u0:ResourceBoheOutNormal
 ```
 
 含义：
 
 - 只 build 当前 `group = ...` resource pointer 对应的 group。
 - 按 key 从小到大，把收集到的 `cs-t0` 源 buffer 整个连续复制到 `ResourceBoheBoneAtlas`。
-- v1 不在 build 阶段分配动态输出 slot，也不建立 original -> mod 映射。
+- build 成功后按 collector group 分配 dynamic slot，并把 `cs-u1` / `cs-u0` 当前底层 resource pointer 映射到声明的动态输出 Resource。
 - build 成功后才执行 `post run`；build 失败会清理当前 group，且不执行 `post run`。
 
 `collect` / `pre collect` / `post collect` 只允许出现在 `Collector*` fast section 内。它们不进入
@@ -685,10 +686,9 @@ cs-u1 = ResourceBoheOutPosition
 run = CustomShaderBoheBorrowF33
 ```
 
-`ResourceBoheOutNormal` / `ResourceBoheOutPosition` 在后续 DynamicBuffer 阶段才会在
-collector post context 中解析为本轮 pool slot。当前 Collector v1 只负责 build
-BoneAtlas 并触发 `post run`；`post run` 内使用的资源仍按现有 Resource/CommandList
-语义显式绑定。
+`ResourceBoheOutNormal` / `ResourceBoheOutPosition` 如果声明了 `dynamic_slots`，会在
+collector post context 中解析为本轮 dynamic slot。`post run` 内仍使用普通
+Resource/CommandList 写法，源码层只负责把这些 Resource 路由到当前 slot。
 
 `post run` 执行期间必须暂停 collector fast gate，避免 `CommandList_BoheSkinPost`
 里的自定义 dispatch 再次触发本 collector。
@@ -714,29 +714,29 @@ group key = collector_id + current cs-u0 resource pointer
 ```
 
 同皮肤多人、主体和残影即使 IB/VB/hash/firstindex 相同，只要原游戏输出的 group
-resource 不同，就会形成不同 group。后续动态映射阶段会扩展为 original resource
-pointer 到动态输出的映射：
+resource 不同，就会形成不同 group。collector 结束段 build 成功后会提交 original
+resource pointer 到动态输出 slot 的映射：
 
 ```text
 original_u0_A/original_u1_A -> mod_u0_A/mod_u1_A
 original_u0_B/original_u1_B -> mod_u0_B/mod_u1_B
 ```
 
-后续 draw 智能绑定只查 resource pointer 映射：
+draw 智能绑定只查 resource pointer 映射：
 
 ```text
 vb slot resource == original_u1 -> bind mod_u1
 vs/ps t slot resource == original_u0 -> bind mod_u0
 ```
 
-映射必须带语义：
+映射语义由 `post collect` 和 draw 侧 `match` 共同决定：
 
-- `original_u0 -> ResourceBoheOutNormal`，默认只替换 `vs-t*` / `ps-t*`。
-- `original_u1 -> ResourceBoheOutPosition`，默认只替换 `vb*`。
-- 跨类型替换必须由 ini 显式允许。
+- `post collect = ..., cs-u0:ResourceBoheOutNormal` 表示当前原游戏 `cs-u0` resource pointer 可以映射到该 Resource 的当前 dynamic slot。
+- `match = vs, dynamic, ResourceBoheOutNormal` 表示只在 VS SRV 槽中查这个映射。
+- `match = vb, dynamic, ResourceBoheOutPosition` 表示只在 VB 槽中查这个映射。
+- 跨类型替换不会自动发生，必须由 ini 显式写对应 stage 的 `match`。
 
-后续动态映射阶段中，映射每帧清空，并递增 map version 让 draw 侧动态 `match` 失效重算。动态输出池固定大小，
-超出直接跳过本轮并记录 debug warning，不运行时无限创建资源。
+动态映射每帧清空。动态输出池固定大小，按 `dynamic_slots` 环形复用，不运行时无限创建资源。
 
 ## 期望 ini 写法
 
@@ -777,7 +777,7 @@ drawindexed = auto
 这里第二条 `match` 仍然使用本次 command list 开始时的原始槽位快照，不会被第一条
 `match` 改写后的槽位状态干扰。
 
-动态资源仍使用普通 `[ResourceXXX]`，通过 `type = DynamicBuffer` 声明运行时资源池：
+动态资源仍使用普通 `[ResourceXXX]`，通过 `dynamic_slots` 声明运行时资源池：
 
 ```ini
 [ResourceBoheBoneAtlas]
@@ -785,16 +785,14 @@ type = Buffer
 ; 具体 desc 按现有 Resource 语法声明
 
 [ResourceBoheOutNormal]
-type = DynamicBuffer
-like = cs-u0
-count = 16
-bind_flags = unordered_access shader_resource
+dynamic_slots = 16
+type = Buffer
+format = R16G16B16A16_SNORM
 
 [ResourceBoheOutPosition]
-type = DynamicBuffer
-like = cs-u1
-count = 16
-bind_flags = unordered_access shader_resource vertex_buffer
+dynamic_slots = 16
+type = Buffer
+stride = 12
 ```
 
 Collector 负责 CS 阶段过滤、收集局部骨骼，并在结束段后构建 BoneAtlas 与动态输出上下文：
@@ -809,13 +807,13 @@ match_cs_u0_hash = 52a23f59
 collect = write, cs-t0, cs-cb0[1]
 
 if cs-cb0[1] == 50316 && cs-cb0[2] == 8666
-    post collect = build, ResourceBoheBoneAtlas
+    post collect = build, ResourceBoheBoneAtlas, cs-u1:ResourceBoheOutPosition, cs-u0:ResourceBoheOutNormal
     post run = CommandList_BoheSkinPost
 endif
 ```
 
-后处理继续使用普通 CommandList 风格。当前 v1 的 `post run` 只是触发现有 command list；
-动态 Resource 解析到本轮 pool slot 是下一阶段：
+后处理继续使用普通 CommandList 风格。`post run` 触发现有 command list；
+声明了 `dynamic_slots` 的 Resource 会在当前 collector post context 内解析到本轮 slot：
 
 ```ini
 [CommandList_BoheSkinPost]
@@ -868,9 +866,9 @@ drawindexed = auto
 - 同一 group 内 key 应唯一；重复 key 只表示覆盖同一段。
 - `cs-t0` copy 大小来自 view/resource 描述，不能使用 `cs-cb0[2]`。
 - `write` 收集到的 `cs-t0/u0/u1` resource pointer 必须 `AddRef` 到 group build 或帧末清理。
-- build 失败、BoneAtlas 容量不足、动态输出 slot 不足时，整组跳过，不建立映射。
-- dynamic resource 在 collector post context 外被绑定时 warning + no-op（后续 DynamicBuffer 阶段）。
-- post skin 成功写入动态输出后才能提交映射；失败时不能建立 original -> mod 映射（后续 DynamicBuffer 阶段）。
+- build 失败、BoneAtlas 容量不足时，整组跳过，不建立映射。
+- `dynamic_slots` 用环形 slot 复用；同一帧同一 collector 超过 slot 数时，较早实例可能被后续实例覆盖，所以 slot 数必须按目标同屏上限配置。
+- dynamic mapping 在 build 成功后、`post run` 前提交；这样可以先保存原游戏 `cs-u*` resource pointer，再让 `post run` 自由改写 CS 槽位。
 - post skin 内部 dispatch 必须暂停 collector，避免递归收集自身。
 - post skin 修改的 CS 状态必须最小保存/恢复，只恢复实际 touched slots。
 - PackPalette / BorrowF33 前必须处理 SRV/UAV 同 resource 读写冲突。
@@ -887,4 +885,58 @@ drawindexed = auto
 - CS collector 热路径不运行通用 CommandList 解释器；`Dispatch` 判断只比较 cached
   slot hash、resource pointer 和 cb0 shadow。
 - `collect = write, ...` / `pre collect = write, ...` 只记录指针与 key，不执行 copy/dispatch。
-- `post collect = build, ...` 只在结束段后执行 BoneAtlas build；动态输出准备是后续阶段。
+- `post collect = build, ...` 只在结束段后执行 BoneAtlas build 和 dynamic slot 激活；平时 collect 不跑 copy/dispatch。
+
+## NTMI Core 边界
+
+当前公共蒙皮执行器拆到 `Core/NTMI`，并使用 `namespace = NTMIv1`。Core 只放通用执行协议、共享 scratch 资源和公共 HLSL，不放角色 hash、collector 结束条件、IB/first_index、贴图或角色 palette 数据。
+
+Core 固定 ABI：
+```ini
+cs-t64 = 当前 Collector build 出来的全局骨骼池
+cs-t65 = 当前部件 palette
+cs-t66 = 当前角色 meta
+cs-t1  = 当前部件 blend
+cs-t2  = 当前部件 frame/normal 输入
+cs-t3  = 当前部件 position 输入
+cs-u0  = 当前部件 normal/frame 输出
+cs-u1  = 当前部件 position 输出
+
+$\NTMIv1\local_t0_rows = local_bone_count * 3
+$\NTMIv1\vertex_count = vertex_count
+run = CommandList\NTMIv1\SkinFromBoundSlots
+```
+
+角色 ini 仍然负责：
+- `Collector*` section。collector 是角色和游戏管线相关的命中规则，不进入 Core。
+- 静态数据资源，例如 `Resource\YihuanData_4c512c5c\CharacterMetaTable` 和 palette。
+- `TextureOverride` draw 命中、智能 `match` 绑定和最终 `drawindexed`。
+- post 阶段把角色资源绑定到 Core ABI，再调用 `CommandList\NTMIv1\SkinFromBoundSlots`。
+
+`BoneStore` 作为结构名废弃。角色数据 namespace 使用更中性的 `YihuanData_xxx`；公共 HLSL 使用 `Core/NTMI/Shaders`。这样多个角色和多个 mod 可以共享同一套 Core HLSL，但每个角色仍然保留自己的 collector、palette、meta 和 draw 规则。
+
+## 当前阶段与下一步
+
+截至当前实现，已经完成并验证的核心链路是：
+
+1. `DrawIndexed` 入口 fast TextureOverride，不再依赖 `ShaderOverride + checktextureoverride = ib`。
+2. 静态 `match = vb/vs/ps, hash, Resource` 智能槽位绑定。
+3. Collector v1：CS 槽位 hash + CB shadow 命中、`collect = write` 轻量收集、`post collect = build` 构建 BoneAtlas。
+4. `dynamic_slots` + `match = vb/vs/ps, dynamic, Resource`：同角色同屏时按原游戏 resource pointer 找回对应动态输出 slot。
+5. NTMI Core：公共 BuildLocalT0 + SkinFromLocalT0 HLSL，角色 ini 只负责绑定 ABI 槽位和调用 `CommandList\NTMIv1\SkinFromBoundSlots`。
+
+还没有完成的关键能力：
+
+1. 可选 touched-slot 自动恢复。
+   - 用 `[FastTextureOverride] auto_restore_touched_slots = 1` 显式开启。
+   - 目标是替代手写 store/restore，但默认关闭。
+   - 恢复发生在 fast TextureOverride post command list 之后。
+
+2. TAA / previous position 的跨帧动态映射。
+   - 当前 `dynamic` 解决的是本帧原游戏输出 resource pointer 到本帧动态输出 slot 的映射。
+   - previous position 需要跨帧维护 original current -> mod previous 的关系，不能简单用当前帧 `cs-u1` 指针替代。
+   - 需要后续设计 `dynamic_prev` 的真实语义，或监听游戏的 previous position copy/rotate 行为。
+
+3. 可选 fast action stream。
+   - 当前命中后仍复用现有 CommandList 解释器。
+   - 后续可以把 `match`、固定槽位绑定、draw、post run 等白名单 op 编译成更薄的 action stream。

@@ -29,6 +29,71 @@ class HackerDevice;
 enum class FrameAnalysisOptions;
 struct ShaderOverride;
 
+struct FastTextureVBRestoreSlot
+{
+	bool valid;
+	ID3D11Buffer *buffer;
+	UINT offset;
+	UINT stride;
+	uint32_t hash;
+	uint32_t logical_hash;
+	ID3D11Resource *logical_resource;
+	bool hash_valid;
+	bool logical_hash_valid;
+	bool logical_resource_valid;
+
+	FastTextureVBRestoreSlot() :
+		valid(false),
+		buffer(NULL),
+		offset(0),
+		stride(0),
+		hash(0),
+		logical_hash(0),
+		logical_resource(NULL),
+		hash_valid(false),
+		logical_hash_valid(false),
+		logical_resource_valid(false)
+	{}
+
+	void Clear()
+	{
+		if (buffer)
+			buffer->Release();
+		*this = FastTextureVBRestoreSlot();
+	}
+};
+
+struct FastTextureSRVRestoreSlot
+{
+	bool valid;
+	ID3D11ShaderResourceView *view;
+	ID3D11Resource *resource;
+	uint32_t hash;
+	uint32_t logical_hash;
+	ID3D11Resource *logical_resource;
+	bool hash_valid;
+	bool logical_hash_valid;
+	bool logical_resource_valid;
+
+	FastTextureSRVRestoreSlot() :
+		valid(false),
+		view(NULL),
+		resource(NULL),
+		hash(0),
+		logical_hash(0),
+		logical_resource(NULL),
+		hash_valid(false),
+		logical_hash_valid(false),
+		logical_resource_valid(false)
+	{}
+
+	void Clear()
+	{
+		if (view)
+			view->Release();
+		*this = FastTextureSRVRestoreSlot();
+	}
+};
 
 struct DrawContext
 {
@@ -36,6 +101,10 @@ struct DrawContext
 	ID3D11VertexShader *oldVertexShader;
 	CommandList *post_commands[5];
 	std::vector<CommandList*> texture_override_post_commands;
+	bool fast_texture_restore_touched;
+	FastTextureVBRestoreSlot fast_texture_vb_restore[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
+	FastTextureSRVRestoreSlot fast_texture_vs_restore[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+	FastTextureSRVRestoreSlot fast_texture_ps_restore[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
 	DrawCallInfo call_info;
 
 	DrawContext(DrawCall type,
@@ -44,10 +113,27 @@ struct DrawContext
 			ID3D11Buffer **indirect_buffer, UINT args_offset) :
 		oldVertexShader(NULL),
 		oldPixelShader(NULL),
+		fast_texture_restore_touched(false),
 		call_info(type, VertexCount, IndexCount, InstanceCount, FirstVertex, FirstIndex, FirstInstance,
 				indirect_buffer, args_offset)
 	{
 		memset(post_commands, 0, sizeof(post_commands));
+	}
+
+	~DrawContext()
+	{
+		ClearFastTextureRestoreSlots();
+	}
+
+	void ClearFastTextureRestoreSlots()
+	{
+		for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; i++)
+			fast_texture_vb_restore[i].Clear();
+		for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++) {
+			fast_texture_vs_restore[i].Clear();
+			fast_texture_ps_restore[i].Clear();
+		}
+		fast_texture_restore_touched = false;
 	}
 };
 
@@ -141,8 +227,10 @@ private:
 		UINT stride;
 		uint32_t hash;
 		uint32_t logical_hash;
+		ID3D11Resource *logical_resource;
 		bool hash_valid;
 		bool logical_hash_valid;
+		bool logical_resource_valid;
 	} mCurrentVertexBuffersBindings[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
 	struct IndexBufferBinding {
 		ID3D11Buffer* buffer;
@@ -155,8 +243,10 @@ private:
 		ID3D11Resource *resource;
 		uint32_t hash;
 		uint32_t logical_hash;
+		ID3D11Resource *logical_resource;
 		bool hash_valid;
 		bool logical_hash_valid;
+		bool logical_resource_valid;
 	} mFastCurrentVSSRV[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT],
 		mFastCurrentPSSRV[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT],
 		mCollectorCurrentCSSRV[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
@@ -170,6 +260,12 @@ private:
 		ID3D11Buffer *buffer;
 	} mCollectorCurrentCSCB[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
 	bool mCollectorPaused;
+	bool mFastDynamicResourceSlotActive;
+	UINT mFastDynamicResourceSlot;
+	DrawContext *mFastTextureRestoreContext;
+	unsigned mFastDynamicResourceMappingFrameNo;
+	typedef std::unordered_map<CustomResource*, UINT> FastDynamicResourceTargets;
+	std::unordered_map<ID3D11Resource*, FastDynamicResourceTargets> mFastDynamicResourceMappings;
 	std::vector<ID3D11Resource *> mCurrentRenderTargets;
 	ID3D11Resource *mCurrentDepthTarget;
 	UINT mCurrentPSUAVStartSlot;
@@ -185,13 +281,25 @@ private:
 	void ProcessFastTextureOverridesBeforeDraw(DrawContext &data);
 	void RunCommandListWithIBThis(CommandList *command_list, DrawCallInfo *call_info, bool post);
 	void RunFastTextureResourceCopy(ResourceCopyOperation *operation, ResourceCopyTarget *dst,
-			CommandListState *state, uint32_t logical_hash);
-	void SyncFastTextureTrackedBinding(ResourceCopyTarget *dst, uint32_t logical_hash);
+			CommandListState *state, uint32_t logical_hash, ID3D11Resource *logical_resource = NULL);
+	void SyncFastTextureTrackedBinding(ResourceCopyTarget *dst, uint32_t logical_hash,
+			ID3D11Resource *logical_resource);
+	void BackupFastTextureTouchedSlot(wchar_t stage, UINT slot);
+	void RestoreFastTextureTouchedSlots(DrawContext &data);
 	void TrackFastShaderResources(FastShaderResourceBinding *current_srvs, UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews);
 	bool GetFastShaderResourceHash(FastShaderResourceBinding *binding, uint32_t *hash);
 	bool GetFastVertexBufferHash(VertexBufferBinding *binding, uint32_t *hash);
 	bool GetFastShaderResourceLogicalHash(FastShaderResourceBinding *binding, uint32_t *hash);
 	bool GetFastVertexBufferLogicalHash(VertexBufferBinding *binding, uint32_t *hash);
+	bool ResolveFastTextureSlotResource(wchar_t stage, UINT slot, ID3D11Resource **resource);
+	void PushFastDynamicResourceSlot(UINT slot, bool *old_active, UINT *old_slot);
+	void PopFastDynamicResourceSlot(bool old_active, UINT old_slot);
+	void ResetFastDynamicResourceMappingsForFrame();
+	void ClearFastDynamicResourceMappings();
+	void AddFastDynamicResourceMapping(ID3D11Resource *source, CustomResource *resource, UINT slot);
+	bool FindFastDynamicResourceMapping(ID3D11Resource *source, CustomResource *resource, UINT *slot);
+	UINT AllocateCollectorDynamicSlot(CollectorRule *collector);
+	void CommitCollectorDynamicMappings(CollectorRule *collector, UINT slot);
 	void TrackCollectorCSShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews);
 	void TrackCollectorCSUnorderedAccessViews(UINT StartSlot, UINT NumUAVs, ID3D11UnorderedAccessView *const *ppUnorderedAccessViews);
 	void TrackCollectorCSConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers);
@@ -280,6 +388,7 @@ protected:
 
 public:
 	HackerContext(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pContext1);
+	~HackerContext();
 
 	void SetHackerDevice(HackerDevice *pDevice);
 	HackerDevice* GetHackerDevice();
@@ -294,7 +403,9 @@ public:
 	virtual void FrameAnalysisTrigger(FrameAnalysisOptions new_options) {};
 	virtual void FrameAnalysisDump(ID3D11Resource *resource, FrameAnalysisOptions options,
 		const wchar_t *target, DXGI_FORMAT format, UINT stride, UINT offset) {};
-	void ApplyFastTextureMatchCommand(wchar_t stage, uint32_t match_hash,
+	CustomResource *ResolveActiveCustomResource(CustomResource *resource);
+	void ApplyFastTextureMatchCommand(wchar_t stage, FastTextureMatchOperation::MatchKind kind,
+			uint32_t match_hash,
 			ResourceCopyOperation *operation, CommandListState *state,
 			const wchar_t *ini_line);
 

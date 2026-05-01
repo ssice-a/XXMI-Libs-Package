@@ -388,6 +388,15 @@ struct CollectorCBCondition {
 	{}
 };
 
+struct CollectorDynamicMapping {
+	CollectorCSSlot source;
+	CustomResource *resource;
+
+	CollectorDynamicMapping() :
+		resource(NULL)
+	{}
+};
+
 struct CollectorRecord {
 	UINT key;
 	ID3D11Resource *source;
@@ -418,15 +427,18 @@ struct CollectorRule {
 	CollectorCBValue collect_key;
 	std::vector<CollectorMatchHash> match_hashes;
 	std::vector<CollectorCBCondition> post_conditions;
+	std::vector<CollectorDynamicMapping> dynamic_mappings;
 	CustomResource *atlas_resource;
 	CommandList post_command_list;
 	std::unordered_map<ID3D11Resource*, CollectorGroup> groups;
 	unsigned frame_no;
+	UINT next_dynamic_slot;
 	bool valid;
 
 	CollectorRule() :
 		atlas_resource(NULL),
 		frame_no(0),
+		next_dynamic_slot(0),
 		valid(false)
 	{}
 };

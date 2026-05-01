@@ -80,6 +80,9 @@ HackerContext::HackerContext(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pCon
 	memset(mCollectorCurrentCSUAV, 0, sizeof(mCollectorCurrentCSUAV));
 	memset(mCollectorCurrentCSCB, 0, sizeof(mCollectorCurrentCSCB));
 	mCollectorPaused = false;
+	mFastDynamicResourceSlotActive = false;
+	mFastDynamicResourceSlot = 0;
+	mFastDynamicResourceMappingFrameNo = 0;
 	mCurrentVertexShader = 0;
 	mCurrentVertexShaderHandle = NULL;
 	mCurrentPixelShader = 0;
@@ -95,6 +98,11 @@ HackerContext::HackerContext(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pCon
 	mCurrentDepthTarget = NULL;
 	mCurrentPSUAVStartSlot = 0;
 	mCurrentPSNumUAVs = 0;
+}
+
+HackerContext::~HackerContext()
+{
+	ClearFastDynamicResourceMappings();
 }
 
 
@@ -732,10 +740,11 @@ void FastTextureMatchOperation::run(CommandListState *state)
 	if (!state->mHackerContext)
 		return;
 
-	state->mHackerContext->ApplyFastTextureMatchCommand(stage, hash, &operation, state, ini_line.c_str());
+	state->mHackerContext->ApplyFastTextureMatchCommand(stage, kind, hash, &operation, state, ini_line.c_str());
 }
 
-void HackerContext::SyncFastTextureTrackedBinding(ResourceCopyTarget *dst, uint32_t logical_hash)
+void HackerContext::SyncFastTextureTrackedBinding(ResourceCopyTarget *dst, uint32_t logical_hash,
+		ID3D11Resource *logical_resource)
 {
 	ID3D11Buffer *buffer = NULL;
 	ID3D11ShaderResourceView *srv = NULL;
@@ -755,6 +764,8 @@ void HackerContext::SyncFastTextureTrackedBinding(ResourceCopyTarget *dst, uint3
 		mCurrentVertexBuffersBindings[dst->slot].hash_valid = false;
 		mCurrentVertexBuffersBindings[dst->slot].logical_hash = logical_hash;
 		mCurrentVertexBuffersBindings[dst->slot].logical_hash_valid = !!logical_hash;
+		mCurrentVertexBuffersBindings[dst->slot].logical_resource = logical_resource;
+		mCurrentVertexBuffersBindings[dst->slot].logical_resource_valid = !!logical_resource;
 		if (buffer)
 			buffer->Release();
 		break;
@@ -780,6 +791,8 @@ void HackerContext::SyncFastTextureTrackedBinding(ResourceCopyTarget *dst, uint3
 			srv_binding->hash_valid = false;
 			srv_binding->logical_hash = logical_hash;
 			srv_binding->logical_hash_valid = !!logical_hash;
+			srv_binding->logical_resource = logical_resource;
+			srv_binding->logical_resource_valid = !!logical_resource;
 		}
 		if (srv)
 			srv->Release();
@@ -790,11 +803,11 @@ void HackerContext::SyncFastTextureTrackedBinding(ResourceCopyTarget *dst, uint3
 }
 
 void HackerContext::RunFastTextureResourceCopy(ResourceCopyOperation *operation, ResourceCopyTarget *dst,
-		CommandListState *state, uint32_t logical_hash)
+		CommandListState *state, uint32_t logical_hash, ID3D11Resource *logical_resource)
 {
 	operation->dst = *dst;
 	operation->run(state);
-	SyncFastTextureTrackedBinding(dst, logical_hash);
+	SyncFastTextureTrackedBinding(dst, logical_hash, logical_resource);
 }
 
 bool HackerContext::GetFastVertexBufferHash(VertexBufferBinding *binding, uint32_t *hash)
@@ -866,13 +879,157 @@ bool HackerContext::GetFastShaderResourceLogicalHash(FastShaderResourceBinding *
 	return !!*hash;
 }
 
-void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, uint32_t match_hash,
+CustomResource *HackerContext::ResolveActiveCustomResource(CustomResource *resource)
+{
+	CustomResource *instance;
+
+	if (!resource || !mFastDynamicResourceSlotActive || resource->dynamic_slots <= 0)
+		return resource;
+
+	instance = resource->GetDynamicInstance(mFastDynamicResourceSlot);
+	return instance ? instance : resource;
+}
+
+void HackerContext::PushFastDynamicResourceSlot(UINT slot, bool *old_active, UINT *old_slot)
+{
+	if (old_active)
+		*old_active = mFastDynamicResourceSlotActive;
+	if (old_slot)
+		*old_slot = mFastDynamicResourceSlot;
+	mFastDynamicResourceSlotActive = true;
+	mFastDynamicResourceSlot = slot;
+}
+
+void HackerContext::PopFastDynamicResourceSlot(bool old_active, UINT old_slot)
+{
+	mFastDynamicResourceSlotActive = old_active;
+	mFastDynamicResourceSlot = old_slot;
+}
+
+void HackerContext::ClearFastDynamicResourceMappings()
+{
+	for (auto &source_it : mFastDynamicResourceMappings) {
+		if (source_it.first)
+			source_it.first->Release();
+	}
+	mFastDynamicResourceMappings.clear();
+}
+
+void HackerContext::ResetFastDynamicResourceMappingsForFrame()
+{
+	if (mFastDynamicResourceMappingFrameNo == G->frame_no)
+		return;
+
+	ClearFastDynamicResourceMappings();
+	for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; i++) {
+		mCurrentVertexBuffersBindings[i].logical_resource = NULL;
+		mCurrentVertexBuffersBindings[i].logical_resource_valid = false;
+	}
+	for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++) {
+		mFastCurrentVSSRV[i].logical_resource = NULL;
+		mFastCurrentVSSRV[i].logical_resource_valid = false;
+		mFastCurrentPSSRV[i].logical_resource = NULL;
+		mFastCurrentPSSRV[i].logical_resource_valid = false;
+	}
+	mFastDynamicResourceMappingFrameNo = G->frame_no;
+}
+
+void HackerContext::AddFastDynamicResourceMapping(ID3D11Resource *source, CustomResource *resource, UINT slot)
+{
+	decltype(mFastDynamicResourceMappings)::iterator source_it;
+
+	if (!source || !resource)
+		return;
+	if (resource->dynamic_slots <= 0 || slot >= (UINT)resource->dynamic_slots)
+		return;
+
+	ResetFastDynamicResourceMappingsForFrame();
+	source_it = mFastDynamicResourceMappings.find(source);
+	if (source_it == mFastDynamicResourceMappings.end()) {
+		source->AddRef();
+		source_it = mFastDynamicResourceMappings.emplace(source, FastDynamicResourceTargets()).first;
+	}
+	source_it->second[resource] = slot;
+}
+
+bool HackerContext::FindFastDynamicResourceMapping(ID3D11Resource *source, CustomResource *resource, UINT *slot)
+{
+	auto source_it = mFastDynamicResourceMappings.find(source);
+	FastDynamicResourceTargets::iterator target_it;
+
+	if (slot)
+		*slot = 0;
+	if (!source || !resource)
+		return false;
+
+	ResetFastDynamicResourceMappingsForFrame();
+	source_it = mFastDynamicResourceMappings.find(source);
+	if (source_it == mFastDynamicResourceMappings.end())
+		return false;
+	target_it = source_it->second.find(resource);
+	if (target_it == source_it->second.end())
+		return false;
+	if (slot)
+		*slot = target_it->second;
+	return true;
+}
+
+bool HackerContext::ResolveFastTextureSlotResource(wchar_t stage, UINT slot, ID3D11Resource **resource)
+{
+	FastShaderResourceBinding *srv_binding = NULL;
+
+	if (resource)
+		*resource = NULL;
+
+	if (stage == L'b') {
+		if (slot >= D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT ||
+				!mCurrentVertexBuffersBindings[slot].buffer)
+			return false;
+		if (resource)
+			*resource = mCurrentVertexBuffersBindings[slot].logical_resource_valid ?
+				mCurrentVertexBuffersBindings[slot].logical_resource :
+				mCurrentVertexBuffersBindings[slot].buffer;
+		return true;
+	}
+
+	if (slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+		return false;
+	if (stage == L'v')
+		srv_binding = &mFastCurrentVSSRV[slot];
+	else if (stage == L'p')
+		srv_binding = &mFastCurrentPSSRV[slot];
+	else
+		return false;
+
+	if (srv_binding->logical_resource_valid) {
+		if (resource)
+			*resource = srv_binding->logical_resource;
+		return true;
+	}
+
+	if (!srv_binding->view)
+		return false;
+	if (!srv_binding->resource) {
+		srv_binding->view->GetResource(&srv_binding->resource);
+		if (!srv_binding->resource)
+			return false;
+		srv_binding->resource->Release();
+	}
+	if (resource)
+		*resource = srv_binding->resource;
+	return true;
+}
+
+void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, FastTextureMatchOperation::MatchKind kind,
+		uint32_t match_hash,
 		ResourceCopyOperation *operation, CommandListState *state, const wchar_t *ini_line)
 {
 	ResourceCopyTarget dst;
 	std::vector<UINT> *slots = NULL;
 	CommandListState::FastTextureMatchSlotSnapshot *snapshot = NULL;
 	uint32_t hash;
+	UINT dynamic_slot = 0;
+	ID3D11Resource *slot_resource = NULL;
 
 	switch (stage) {
 	case L'b':
@@ -892,6 +1049,50 @@ void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, uint32_t match_h
 	}
 
 	for (UINT slot : *slots) {
+		if (kind == FastTextureMatchOperation::MatchKind::DYNAMIC) {
+			if (slot >= (UINT)(stage == L'b' ? D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT :
+						D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT))
+				continue;
+			if (snapshot[slot].valid && !snapshot[slot].hash)
+				continue;
+			if (!operation->src.custom_resource)
+				continue;
+			if (!ResolveFastTextureSlotResource(stage, slot, &slot_resource))
+				continue;
+			if (!FindFastDynamicResourceMapping(slot_resource, operation->src.custom_resource, &dynamic_slot))
+				continue;
+
+			dst = ResourceCopyTarget();
+			if (stage == L'b') {
+				dst.type = ResourceCopyTargetType::VERTEX_BUFFER;
+			} else {
+				dst.type = ResourceCopyTargetType::SHADER_RESOURCE;
+				dst.shader_type = stage;
+			}
+			dst.slot = slot;
+
+			bool old_active;
+			UINT old_slot;
+			PushFastDynamicResourceSlot(dynamic_slot, &old_active, &old_slot);
+			RunFastTextureResourceCopy(operation, &dst, state, 0, slot_resource);
+			PopFastDynamicResourceSlot(old_active, old_slot);
+
+			snapshot[slot].valid = true;
+			snapshot[slot].hash = 0;
+
+			if (G->analyse_frame && operation->src.custom_resource) {
+				if (stage == L'b')
+					FrameAnalysisLog("3DMigoto FastTextureOverride %S match vb%u dynamic slot=%u source=0x%p -> [%S]\n",
+							ini_line, slot, dynamic_slot, slot_resource,
+							operation->src.custom_resource->name.c_str());
+				else
+					FrameAnalysisLog("3DMigoto FastTextureOverride %S match %lc%ls%u dynamic slot=%u source=0x%p -> [%S]\n",
+							ini_line, stage, L"s-t", slot, dynamic_slot, slot_resource,
+							operation->src.custom_resource->name.c_str());
+			}
+			continue;
+		}
+
 		if (stage == L'b') {
 			if (slot >= D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
 				continue;
@@ -950,6 +1151,8 @@ void HackerContext::TrackFastShaderResources(FastShaderResourceBinding *current_
 		current_srvs[StartSlot + i].hash_valid = false;
 		current_srvs[StartSlot + i].logical_hash = 0;
 		current_srvs[StartSlot + i].logical_hash_valid = false;
+		current_srvs[StartSlot + i].logical_resource = NULL;
+		current_srvs[StartSlot + i].logical_resource_valid = false;
 	}
 }
 
@@ -1141,6 +1344,7 @@ void HackerContext::ProcessCollectorsBeforeDispatch(DispatchContext *context)
 		if (collector.frame_no != G->frame_no) {
 			ClearCollectorGroups(&collector);
 			collector.frame_no = G->frame_no;
+			collector.next_dynamic_slot = 0;
 		}
 
 		matched = true;
@@ -1277,6 +1481,48 @@ fail:
 	return false;
 }
 
+UINT HackerContext::AllocateCollectorDynamicSlot(CollectorRule *collector)
+{
+	UINT slot_count = 0;
+
+	if (!collector || collector->dynamic_mappings.empty())
+		return 0;
+
+	for (auto &mapping : collector->dynamic_mappings) {
+		if (!mapping.resource || mapping.resource->dynamic_slots <= 0)
+			return 0;
+		if (!slot_count || (UINT)mapping.resource->dynamic_slots < slot_count)
+			slot_count = (UINT)mapping.resource->dynamic_slots;
+	}
+	if (!slot_count)
+		return 0;
+
+	return collector->next_dynamic_slot++ % slot_count;
+}
+
+void HackerContext::CommitCollectorDynamicMappings(CollectorRule *collector, UINT slot)
+{
+	ID3D11Resource *source = NULL;
+
+	if (!collector)
+		return;
+
+	ResetFastDynamicResourceMappingsForFrame();
+	for (auto &mapping : collector->dynamic_mappings) {
+		source = NULL;
+		if (!mapping.resource || mapping.resource->dynamic_slots <= 0 ||
+				slot >= (UINT)mapping.resource->dynamic_slots)
+			continue;
+		if (!ResolveCollectorResource(mapping.source, &source, NULL, false))
+			continue;
+		AddFastDynamicResourceMapping(source, mapping.resource, slot);
+		if (G->analyse_frame)
+			FrameAnalysisLog("3DMigoto Collector [%S] dynamic map cs-%lc%u=0x%p -> [%S] slot=%u\n",
+					collector->ini_section.c_str(), mapping.source.type, mapping.source.slot,
+					source, mapping.resource->name.c_str(), slot);
+	}
+}
+
 void HackerContext::ProcessCollectorsAfterDispatch(DispatchContext *context)
 {
 	if (context->collector_post_actions.empty())
@@ -1286,12 +1532,22 @@ void HackerContext::ProcessCollectorsAfterDispatch(DispatchContext *context)
 		bool built = BuildCollectorBoneAtlas(action.collector, action.group_resource);
 		if (built && !action.collector->post_command_list.commands.empty()) {
 			bool was_paused = mCollectorPaused;
+			bool old_dynamic_active = false;
+			UINT old_dynamic_slot = 0;
+			UINT dynamic_slot = AllocateCollectorDynamicSlot(action.collector);
 			if (G->analyse_frame)
 				FrameAnalysisLog("3DMigoto Collector [%S] post run\n",
 						action.collector->ini_section.c_str());
 			mCollectorPaused = true;
+			if (!action.collector->dynamic_mappings.empty()) {
+				CommitCollectorDynamicMappings(action.collector, dynamic_slot);
+				PushFastDynamicResourceSlot(dynamic_slot, &old_dynamic_active, &old_dynamic_slot);
+			}
 			RunCommandList(mHackerDevice, this, &action.collector->post_command_list,
 					&context->call_info, true);
+			if (!action.collector->dynamic_mappings.empty()) {
+				PopFastDynamicResourceSlot(old_dynamic_active, old_dynamic_slot);
+			}
 			mCollectorPaused = was_paused;
 		}
 		ClearCollectorGroup(action.collector, action.group_resource);
@@ -2174,6 +2430,8 @@ STDMETHODIMP_(void) HackerContext::IASetVertexBuffers(THIS_
 				mCurrentVertexBuffersBindings[i].hash_valid = false;
 				mCurrentVertexBuffersBindings[i].logical_hash = 0;
 				mCurrentVertexBuffersBindings[i].logical_hash_valid = false;
+				mCurrentVertexBuffersBindings[i].logical_resource = NULL;
+				mCurrentVertexBuffersBindings[i].logical_resource_valid = false;
 			} else {
 				mCurrentVertexBuffersBindings[i].buffer = NULL;
 				mCurrentVertexBuffersBindings[i].offset = 0;
@@ -2182,6 +2440,8 @@ STDMETHODIMP_(void) HackerContext::IASetVertexBuffers(THIS_
 				mCurrentVertexBuffersBindings[i].hash_valid = false;
 				mCurrentVertexBuffersBindings[i].logical_hash = 0;
 				mCurrentVertexBuffersBindings[i].logical_hash_valid = false;
+				mCurrentVertexBuffersBindings[i].logical_resource = NULL;
+				mCurrentVertexBuffersBindings[i].logical_resource_valid = false;
 			}
 		 }
 	 }

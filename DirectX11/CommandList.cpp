@@ -4201,16 +4201,66 @@ CustomResource::CustomResource() :
 	width_multiply(1.0f),
 	height_multiply(1.0f),
 	initial_data(NULL),
-	initial_data_size(0)
+	initial_data_size(0),
+	dynamic_slots(0)
 {}
 
 CustomResource::~CustomResource()
 {
+	for (auto instance : dynamic_instances)
+		delete instance;
+	dynamic_instances.clear();
 	if (resource)
 		resource->Release();
 	if (view)
 		view->Release();
 	free(initial_data);
+}
+
+CustomResource *CustomResource::GetDynamicInstance(UINT slot)
+{
+	CustomResource *instance;
+
+	if (dynamic_slots <= 0)
+		return this;
+	if (slot >= (UINT)dynamic_slots)
+		return NULL;
+
+	if (dynamic_instances.size() <= slot)
+		dynamic_instances.resize((size_t)slot + 1, NULL);
+
+	instance = dynamic_instances[slot];
+	if (instance)
+		return instance;
+
+	instance = new CustomResource();
+	instance->name = name + L"#" + std::to_wstring(slot);
+	instance->bind_flags = bind_flags;
+	instance->misc_flags = misc_flags;
+	instance->stride = stride;
+	instance->offset = offset;
+	instance->buf_size = buf_size;
+	instance->format = format;
+	instance->max_copies_per_frame = max_copies_per_frame;
+	instance->filename = filename;
+	instance->override_type = override_type;
+	instance->override_bind_flags = override_bind_flags;
+	instance->override_misc_flags = override_misc_flags;
+	instance->override_format = override_format;
+	instance->override_width = override_width;
+	instance->override_height = override_height;
+	instance->override_depth = override_depth;
+	instance->override_mips = override_mips;
+	instance->override_array = override_array;
+	instance->override_msaa = override_msaa;
+	instance->override_msaa_quality = override_msaa_quality;
+	instance->override_byte_width = override_byte_width;
+	instance->override_stride = override_stride;
+	instance->width_multiply = width_multiply;
+	instance->height_multiply = height_multiply;
+	instance->dynamic_slots = 0;
+	dynamic_instances[slot] = instance;
+	return instance;
 }
 
 void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
@@ -5497,6 +5547,14 @@ bool CommandPlaceholder::noop(bool post, bool ignore_cto_pre, bool ignore_cto_po
 	return true;
 }
 
+CustomResource *ResourceCopyTarget::ActiveCustomResource(CommandListState *state) const
+{
+	if (type != ResourceCopyTargetType::CUSTOM_RESOURCE || !custom_resource)
+		return custom_resource;
+	if (!state || !state->mHackerContext)
+		return custom_resource;
+	return state->mHackerContext->ResolveActiveCustomResource(custom_resource);
+}
 ID3D11Resource *ResourceCopyTarget::GetResource(
 		CommandListState *state,
 		ID3D11View **view,   // Used by textures, render targets, depth/stencil buffers & UAVs
@@ -5685,22 +5743,27 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 		return res;
 
 	case ResourceCopyTargetType::CUSTOM_RESOURCE:
-		custom_resource->expire(mOrigDevice1, mOrigContext1);
+	{
+		CustomResource *active_resource = ActiveCustomResource(state);
+		if (!active_resource)
+			return NULL;
+
+		active_resource->expire(mOrigDevice1, mOrigContext1);
 
 		if (dst)
 			bind_flags = dst->BindFlags(state, &misc_flags);
-		custom_resource->Substantiate(mOrigDevice1, bind_flags, misc_flags);
+		active_resource->Substantiate(mOrigDevice1, bind_flags, misc_flags);
 
 		if (stride)
-			*stride = custom_resource->stride;
+			*stride = active_resource->stride;
 		if (offset)
-			*offset = custom_resource->offset;
+			*offset = active_resource->offset;
 		if (format)
-			*format = custom_resource->format;
+			*format = active_resource->format;
 		if (buf_size)
-			*buf_size = custom_resource->buf_size;
+			*buf_size = active_resource->buf_size;
 
-		if (custom_resource->is_null) {
+		if (active_resource->is_null) {
 			// Optimisation to allow the resource to be set to null
 			// without throwing away the cache so we don't
 			// endlessly create & destroy temporary resources.
@@ -5708,12 +5771,13 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 			return NULL;
 		}
 
-		if (custom_resource->view)
-			custom_resource->view->AddRef();
-		*view = custom_resource->view;
-		if (custom_resource->resource)
-			custom_resource->resource->AddRef();
-		return custom_resource->resource;
+		if (active_resource->view)
+			active_resource->view->AddRef();
+		*view = active_resource->view;
+		if (active_resource->resource)
+			active_resource->resource->AddRef();
+		return active_resource->resource;
+	}
 
 	case ResourceCopyTargetType::INI_PARAMS:
 		if (mHackerDevice->mIniResourceView)
@@ -6044,9 +6108,14 @@ D3D11_BIND_FLAG ResourceCopyTarget::BindFlags(CommandListState *state, D3D11_RES
 		case ResourceCopyTargetType::UNORDERED_ACCESS_VIEW:
 			return D3D11_BIND_UNORDERED_ACCESS;
 		case ResourceCopyTargetType::CUSTOM_RESOURCE:
+		{
+			CustomResource *active_resource = ActiveCustomResource(state);
+			if (!active_resource)
+				return (D3D11_BIND_FLAG)0;
 			if (misc_flags)
-				*misc_flags = custom_resource->misc_flags;
-			return custom_resource->bind_flags;
+				*misc_flags = active_resource->misc_flags;
+			return active_resource->bind_flags;
+		}
 		case ResourceCopyTargetType::THIS_RESOURCE:
 			if (state) {
 				if (state->this_target)
@@ -7460,16 +7529,20 @@ void ResourceCopyOperation::run(CommandListState *state)
 	UINT offset = 0;
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 	UINT buf_src_size = 0, buf_dst_size = 0;
+	ResourceCopyTarget active_dst = dst;
 
 	COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
 
+	if (dst.type == ResourceCopyTargetType::CUSTOM_RESOURCE)
+		active_dst.custom_resource = dst.ActiveCustomResource(state);
+
 	if (src.type == ResourceCopyTargetType::EMPTY) {
-		dst.SetResource(state, NULL, NULL, 0, 0, DXGI_FORMAT_UNKNOWN, 0);
+		active_dst.SetResource(state, NULL, NULL, 0, 0, DXGI_FORMAT_UNKNOWN, 0);
 		return;
 	}
 
 	src_resource = src.GetResource(state, &src_view, &stride, &offset, &format, &buf_src_size,
-			((options & ResourceCopyOptions::REFERENCE) ? &dst : NULL));
+			((options & ResourceCopyOptions::REFERENCE) ? &active_dst : NULL));
 	if (!src_resource) {
 		COMMAND_LIST_LOG(state, "  Copy source was NULL\n");
 		if (!(options & ResourceCopyOptions::UNLESS_NULL)) {
@@ -7478,40 +7551,40 @@ void ResourceCopyOperation::run(CommandListState *state)
 			// this will make errors more obvious if we copy
 			// something that doesn't exist. This behaviour can be
 			// overridden with the unless_null keyword.
-			dst.SetResource(state, NULL, NULL, 0, 0, DXGI_FORMAT_UNKNOWN, 0);
+			active_dst.SetResource(state, NULL, NULL, 0, 0, DXGI_FORMAT_UNKNOWN, 0);
 		}
 		return;
 	}
 
-	if (dst.type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
+	if (active_dst.type == ResourceCopyTargetType::CUSTOM_RESOURCE && active_dst.custom_resource) {
 		// If we're copying to a custom resource, use the resource &
 		// view in the CustomResource directly as the cache instead of
 		// the cache in the ResourceCopyOperation. This will reduce the
 		// number of extra resources we have floating around if copying
 		// something to a single custom resource from multiple shaders.
-		pp_cached_resource = &dst.custom_resource->resource;
-		pp_cached_device = &dst.custom_resource->device;
-		p_resource_pool = &dst.custom_resource->resource_pool;
-		pp_cached_view = &dst.custom_resource->view;
+		pp_cached_resource = &active_dst.custom_resource->resource;
+		pp_cached_device = &active_dst.custom_resource->device;
+		p_resource_pool = &active_dst.custom_resource->resource_pool;
+		pp_cached_view = &active_dst.custom_resource->view;
 
-		if (dst.custom_resource->max_copies_per_frame) {
-			if (dst.custom_resource->frame_no != G->frame_no) {
-				dst.custom_resource->frame_no = G->frame_no;
-				dst.custom_resource->copies_this_frame = 1;
-			} else if (dst.custom_resource->copies_this_frame++ >= dst.custom_resource->max_copies_per_frame) {
+		if (active_dst.custom_resource->max_copies_per_frame) {
+			if (active_dst.custom_resource->frame_no != G->frame_no) {
+				active_dst.custom_resource->frame_no = G->frame_no;
+				active_dst.custom_resource->copies_this_frame = 1;
+			} else if (active_dst.custom_resource->copies_this_frame++ >= active_dst.custom_resource->max_copies_per_frame) {
 				COMMAND_LIST_LOG(state, "  max_copies_per_frame exceeded\n");
 				Profiling::max_copies_per_frame_exceeded++;
 				return;
 			}
 		}
 
-		dst.custom_resource->OverrideOutOfBandInfo(&format, &stride);
+		active_dst.custom_resource->OverrideOutOfBandInfo(&format, &stride);
 	}
 
 	FillInMissingInfo(src.type, src_resource, src_view, &stride, &offset, &buf_src_size, &format);
 
 	if (options & ResourceCopyOptions::COPY_MASK) {
-		RecreateCompatibleResource(&ini_line, &dst, src_resource,
+		RecreateCompatibleResource(&ini_line, &active_dst, src_resource,
 			pp_cached_resource, p_resource_pool, src_view, pp_cached_view,
 			state,
 			options, stride, offset, format, &buf_dst_size);
@@ -7547,7 +7620,7 @@ void ResourceCopyOperation::run(CommandListState *state)
 		COMMAND_LIST_LOG(state, "  copying by reference\n");
 		Profiling::resource_reference_copies++;
 		dst_resource = src_resource;
-		if (src_view && (EquivTarget(src.type) == EquivTarget(dst.type))) {
+		if (src_view && (EquivTarget(src.type) == EquivTarget(active_dst.type))) {
 			dst_view = src_view;
 		} else if (*pp_cached_view) {
 			if (ViewMatchesResource(*pp_cached_view, dst_resource)) {
@@ -7566,14 +7639,14 @@ void ResourceCopyOperation::run(CommandListState *state)
 	}
 
 	if (!dst_view) {
-		dst_view = CreateCompatibleView(&dst, dst_resource, state,
+		dst_view = CreateCompatibleView(&active_dst, dst_resource, state,
 				stride, offset, format, buf_src_size, options);
 		// Not checking for NULL return as view's are not applicable to
 		// all types. Legitimate failures are logged.
 		*pp_cached_view = dst_view;
 	}
 
-	dst.SetResource(state, dst_resource, dst_view, stride, offset, format, buf_dst_size);
+	active_dst.SetResource(state, dst_resource, dst_view, stride, offset, format, buf_dst_size);
 
 	if (options & ResourceCopyOptions::SET_VIEWPORT)
 		SetViewportFromResource(state, dst_resource);

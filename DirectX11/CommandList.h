@@ -532,11 +532,14 @@ public:
 
 	void *initial_data;
 	size_t initial_data_size;
+	int dynamic_slots;
+	std::vector<CustomResource*> dynamic_instances;
 
 	CustomResource();
 	~CustomResource();
 
 	void Substantiate(ID3D11Device *mOrigDevice, D3D11_BIND_FLAG bind_flags, D3D11_RESOURCE_MISC_FLAG misc_flags);
+	CustomResource *GetDynamicInstance(UINT slot);
 	void OverrideBufferDesc(D3D11_BUFFER_DESC *desc);
 	void OverrideTexDesc(D3D11_TEXTURE1D_DESC *desc);
 	void OverrideTexDesc(D3D11_TEXTURE2D_DESC *desc);
@@ -599,6 +602,7 @@ public:
 	{}
 
 	bool ParseTarget(const wchar_t *target, bool is_source, const wstring *ini_namespace);
+	CustomResource *ActiveCustomResource(CommandListState *state) const;
 	ID3D11Resource *GetResource(CommandListState *state,
 			ID3D11View **view,
 			UINT *stride,
@@ -690,12 +694,19 @@ public:
 
 class FastTextureMatchOperation : public CommandListCommand {
 public:
+	enum class MatchKind {
+		HASH,
+		DYNAMIC,
+	};
+
 	wchar_t stage;
+	MatchKind kind;
 	uint32_t hash;
 	ResourceCopyOperation operation;
 
 	FastTextureMatchOperation() :
 		stage(L'\0'),
+		kind(MatchKind::HASH),
 		hash(0)
 	{}
 

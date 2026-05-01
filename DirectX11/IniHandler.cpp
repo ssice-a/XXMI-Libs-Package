@@ -1856,6 +1856,9 @@ static void ParseResourceSections()
 		custom_resource->override_msaa_quality = GetIniInt(i->first.c_str(), L"msaa_quality", -1, NULL);
 		custom_resource->override_byte_width = GetIniInt(i->first.c_str(), L"byte_width", -1, NULL);
 		custom_resource->override_stride = GetIniInt(i->first.c_str(), L"stride", -1, NULL);
+		custom_resource->dynamic_slots = GetIniInt(i->first.c_str(), L"dynamic_slots", 0, NULL);
+		if (custom_resource->dynamic_slots < 0)
+			custom_resource->dynamic_slots = 0;
 
 		custom_resource->width_multiply = GetIniFloat(i->first.c_str(), L"width_multiply", 1.0f, NULL);
 		custom_resource->height_multiply = GetIniFloat(i->first.c_str(), L"height_multiply", 1.0f, NULL);
@@ -2901,7 +2904,7 @@ bool ParseCommandListFastTextureMatchCommand(const wchar_t *section,
 	ResourceCopyTarget dst;
 	FastTextureMatchOperation *operation;
 	D3D11_RESOURCE_MISC_FLAG misc_flags = (D3D11_RESOURCE_MISC_FLAG)0;
-	uint32_t hash;
+	uint32_t hash = 0;
 
 	if (wcscmp(key, L"match"))
 		return false;
@@ -2935,23 +2938,30 @@ bool ParseCommandListFastTextureMatchCommand(const wchar_t *section,
 		goto bail;
 	}
 
-	if (!hash_token.compare(L"dynamic")) {
-		IniWarningW(L"Dynamic fast TextureOverride match is not implemented yet, ignoring line\n - [%ls]\n",
-				section);
-		goto bail;
-	}
-
-	if (!parse_hex_uint32_token(hash_token, &hash)) {
-		IniWarningW(L"Invalid match hash \"%ls\"\n - [%ls]\n", hash_token.c_str(), section);
-		goto bail;
-	}
-
 	if (!source.ParseTarget(resource_token.c_str(), true, ini_namespace)) {
 		IniWarningW(L"Invalid match resource \"%ls\"\n - [%ls]\n", resource_token.c_str(), section);
 		goto bail;
 	}
 
-	operation->hash = hash;
+	if (!hash_token.compare(L"dynamic")) {
+		operation->kind = FastTextureMatchOperation::MatchKind::DYNAMIC;
+		if (source.type != ResourceCopyTargetType::CUSTOM_RESOURCE) {
+			IniWarningW(L"Dynamic match requires a Resource source\n - [%ls]\n", section);
+			goto bail;
+		}
+	} else if (!hash_token.compare(L"dynamic_prev")) {
+		IniWarningW(L"dynamic_prev match is not implemented yet; use dynamic for current-frame resources\n - [%ls]\n",
+				section);
+		goto bail;
+	} else {
+		if (!parse_hex_uint32_token(hash_token, &hash)) {
+			IniWarningW(L"Invalid match hash \"%ls\"\n - [%ls]\n", hash_token.c_str(), section);
+			goto bail;
+		}
+		operation->kind = FastTextureMatchOperation::MatchKind::HASH;
+		operation->hash = hash;
+	}
+
 	operation->operation.src = source;
 	operation->operation.options = ResourceCopyOptions::REFERENCE;
 	operation->ini_line = L"[" + wstring(section) + L"] match = " + *val;
@@ -3174,8 +3184,8 @@ static bool parse_collector_post_collect(const wchar_t *section, const std::wstr
 	std::wstring resource_token;
 	ResourceCopyTarget atlas;
 
-	if (tokens.size() != 2) {
-		IniWarningW(L"Invalid post collect syntax, expected: post collect = build, ResourceXXX\n - [%ls]\n", section);
+	if (tokens.size() < 2) {
+		IniWarningW(L"Invalid post collect syntax, expected: post collect = build, ResourceXXX[, cs-uN:ResourceXXX]\n - [%ls]\n", section);
 		return false;
 	}
 
@@ -3195,6 +3205,35 @@ static bool parse_collector_post_collect(const wchar_t *section, const std::wstr
 	}
 
 	rule->atlas_resource = atlas.custom_resource;
+	for (size_t i = 2; i < tokens.size(); i++) {
+		std::wstring mapping_token = trim_wstring(tokens[i]);
+		size_t colon = mapping_token.find(L':');
+		CollectorDynamicMapping mapping;
+		ResourceCopyTarget target;
+
+		if (colon == std::wstring::npos) {
+			IniWarningW(L"Invalid dynamic collector mapping \"%ls\"; expected cs-uN:ResourceXXX\n - [%ls]\n",
+					mapping_token.c_str(), section);
+			return false;
+		}
+		if (!parse_collector_cs_slot(mapping_token.substr(0, colon), &mapping.source) ||
+				mapping.source.type != L'u') {
+			IniWarningW(L"Invalid dynamic collector source \"%ls\"; expected cs-uN\n - [%ls]\n",
+					trim_wstring(mapping_token.substr(0, colon)).c_str(), section);
+			return false;
+		}
+		resource_token = trim_wstring(mapping_token.substr(colon + 1));
+		std::transform(resource_token.begin(), resource_token.end(), resource_token.begin(), ::towlower);
+		if (!target.ParseTarget(resource_token.c_str(), false, ini_namespace) ||
+				target.type != ResourceCopyTargetType::CUSTOM_RESOURCE) {
+			IniWarningW(L"Invalid dynamic collector resource \"%ls\"\n - [%ls]\n",
+					trim_wstring(mapping_token.substr(colon + 1)).c_str(), section);
+			return false;
+		}
+		mapping.resource = target.custom_resource;
+		rule->dynamic_mappings.push_back(mapping);
+		watch_collector_slot(mapping.source);
+	}
 	return true;
 }
 
