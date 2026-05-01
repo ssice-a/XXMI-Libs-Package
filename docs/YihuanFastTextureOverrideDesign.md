@@ -351,6 +351,7 @@ auto_restore_touched_slots = 0
 - 原 draw 或 `handling = skip` 后继续执行 fast TextureOverride post command list。
 - post command list 执行完后自动恢复 touched slots，然后再进入 ShaderOverride post。
 - 当前 touched slots 来自 fast TextureOverride 范围内实际写入的 `IB`、`VB`、`VS SRV`、`PS SRV` 槽位，包括 `match = vb/vs/ps, hash|dynamic, Resource` 和显式 `ib = ...` / `vb0 = ...` / `vs-tN = ...` / `ps-tN = ...`。不保存全管线状态，也不恢复未写入槽位。
+- 同一个开关也作用于 Collector 的 `post run`：post command list 写入的 `CS SRV`、`CS UAV`、`CS CB` touched slots 会在 post run 结束后恢复。恢复的是槽位绑定状态，不回滚 CustomShader 写入的资源内容。
 - 自动恢复只作为调试/兼容开关，不作为默认热路径。
 
 因此：
@@ -358,6 +359,7 @@ auto_restore_touched_slots = 0
 - `match = ps, hash, ResourceX` 命中后，在默认模式下槽位保持为 `ResourceX`，直到游戏或 ini 后续改写它。
 - 开启 `auto_restore_touched_slots = 1` 后，槽位只在当前 fast override 的 pre/draw/post 范围内保持替换，post 结束后恢复。
 - fast path 会为被 `match` 改写的 VB/VS/PS 槽位保留逻辑原始 hash。也就是说，即使槽位当前真实资源已经是 `ResourceX`，后续命中的 fast `TextureOverride` 仍可用原游戏 hash 再次找到该槽位，直到游戏原生 `Set*` 调用重新绑定该槽位并刷新逻辑 hash。
+- Collector post run 若需要临时绑定 `cs-t*`、`cs-u*`、`cs-cb*`，建议开启 `auto_restore_touched_slots = 1`，否则这些 CS 槽位会像普通 3Dmigoto command list 一样继续留在上下文里，可能污染原游戏后续 dispatch。
 - 若只想跳过原 draw，应使用 `handling = skip`。
 - CustomShader 的 SRV/UAV 冲突保护仍可以在内部临时 null 并恢复，因为这是 D3D11 正确性保护，不是 TextureOverride 槽位语义恢复。
 
@@ -897,6 +899,8 @@ drawindexed = auto
 `match_vs_slots` 中逻辑 hash 等于原 VB、但底层 resource pointer 不等于原 VB 的槽位。
 这样不同 pass 里 previous position 不管落在 `vs-t4` 还是其他 VS SRV 槽，都能按内容匹配。
 
+`dynamic_prev_of` 的值按普通 Resource 引用解析，`ResourceXXX` 前缀大小写不敏感，并沿用当前 ini namespace。
+
 同一 stage 可以写多条 `match`，运行时按 command list 书写顺序执行。为了避免语义混乱，
 约定同一 draw 前先写 dynamic / dynamic_prev，再写 static hash match；每条 `match`
 都会使用本次 command list 开始时的槽位快照，因此前一条替换不会污染后一条的匹配依据。
@@ -915,7 +919,7 @@ drawindexed = auto
 - dynamic mapping 在 build 成功后、`post run` 前提交；这样可以先保存原游戏 `cs-u*` resource pointer，再让 `post run` 自由改写 CS 槽位。
 - `dynamic_prev_of` 依赖稳定 dynamic slot；如果同屏数超过 `dynamic_slots` 导致 slot 被覆盖，previous position 会退化为错误的上一实例。
 - post skin 内部 dispatch 必须暂停 collector，避免递归收集自身。
-- post skin 修改的 CS 状态必须最小保存/恢复，只恢复实际 touched slots。
+- post skin 修改的 CS 状态必须最小保存/恢复，只恢复实际 touched slots；当前实现受 `[FastTextureOverride] auto_restore_touched_slots` 控制，覆盖 Collector post run 中实际写入的 `cs-t/cs-u/cs-cb`。
 - PackPalette / BorrowF33 前必须处理 SRV/UAV 同 resource 读写冲突。
 - 未完成 group 在帧末清理，避免跨帧混入。
 

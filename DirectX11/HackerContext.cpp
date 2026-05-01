@@ -826,8 +826,16 @@ void HackerContext::BackupFastTextureTouchedTarget(ResourceCopyTarget *dst)
 		BackupFastTextureTouchedSlot(L'i', 0);
 		break;
 	case ResourceCopyTargetType::SHADER_RESOURCE:
-		if (dst->shader_type == L'v' || dst->shader_type == L'p')
+		if (dst->shader_type == L'v' || dst->shader_type == L'p' || dst->shader_type == L'c')
 			BackupFastTextureTouchedSlot(dst->shader_type, dst->slot);
+		break;
+	case ResourceCopyTargetType::UNORDERED_ACCESS_VIEW:
+		if (dst->shader_type == L'c')
+			BackupFastTextureTouchedSlot(L'u', dst->slot);
+		break;
+	case ResourceCopyTargetType::CONSTANT_BUFFER:
+		if (dst->shader_type == L'c')
+			BackupFastTextureTouchedSlot(L'C', dst->slot);
 		break;
 	default:
 		break;
@@ -886,15 +894,19 @@ void HackerContext::BackupFastTextureTouchedSlot(wchar_t stage, UINT slot)
 		return;
 	}
 
-	if (stage == L'v' || stage == L'p') {
+	if (stage == L'v' || stage == L'p' || stage == L'c') {
 		if (slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
 			return;
 
 		FastTextureSRVRestoreSlot &backup = (stage == L'v') ?
 			mFastTextureRestoreContext->fast_texture_vs_restore[slot] :
-			mFastTextureRestoreContext->fast_texture_ps_restore[slot];
+			(stage == L'p') ?
+			mFastTextureRestoreContext->fast_texture_ps_restore[slot] :
+			mFastTextureRestoreContext->fast_texture_cs_restore[slot];
 		FastShaderResourceBinding &binding = (stage == L'v') ?
-			mFastCurrentVSSRV[slot] : mFastCurrentPSSRV[slot];
+			mFastCurrentVSSRV[slot] :
+			(stage == L'p') ? mFastCurrentPSSRV[slot] :
+			mCollectorCurrentCSSRV[slot];
 		ID3D11ShaderResourceView *view = NULL;
 
 		if (backup.valid)
@@ -902,8 +914,10 @@ void HackerContext::BackupFastTextureTouchedSlot(wchar_t stage, UINT slot)
 
 		if (stage == L'v')
 			mOrigContext1->VSGetShaderResources(slot, 1, &view);
-		else
+		else if (stage == L'p')
 			mOrigContext1->PSGetShaderResources(slot, 1, &view);
+		else
+			mOrigContext1->CSGetShaderResources(slot, 1, &view);
 
 		backup.valid = true;
 		backup.view = view;
@@ -915,10 +929,50 @@ void HackerContext::BackupFastTextureTouchedSlot(wchar_t stage, UINT slot)
 		backup.logical_resource = binding.logical_resource;
 		backup.logical_resource_valid = binding.logical_resource_valid;
 		mFastTextureRestoreContext->fast_texture_restore_touched = true;
+		return;
+	}
+
+	if (stage == L'u') {
+		ID3D11UnorderedAccessView *view = NULL;
+
+		if (slot >= D3D11_PS_CS_UAV_REGISTER_COUNT)
+			return;
+
+		FastTextureUAVRestoreSlot &backup = mFastTextureRestoreContext->fast_texture_cs_uav_restore[slot];
+		FastUnorderedAccessBinding &binding = mCollectorCurrentCSUAV[slot];
+
+		if (backup.valid)
+			return;
+
+		mOrigContext1->CSGetUnorderedAccessViews(slot, 1, &view);
+		backup.valid = true;
+		backup.view = view;
+		backup.resource = binding.resource;
+		backup.hash = binding.hash;
+		backup.hash_valid = binding.hash_valid;
+		mFastTextureRestoreContext->fast_texture_restore_touched = true;
+		return;
+	}
+
+	if (stage == L'C') {
+		ID3D11Buffer *buffer = NULL;
+
+		if (slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
+			return;
+
+		FastTextureCBRestoreSlot &backup = mFastTextureRestoreContext->fast_texture_cs_cb_restore[slot];
+
+		if (backup.valid)
+			return;
+
+		mOrigContext1->CSGetConstantBuffers(slot, 1, &buffer);
+		backup.valid = true;
+		backup.buffer = buffer;
+		mFastTextureRestoreContext->fast_texture_restore_touched = true;
 	}
 }
 
-void HackerContext::RestoreFastTextureTouchedSlots(DrawContext &data)
+void HackerContext::RestoreFastTextureTouchedSlots(FastTextureRestoreContext &data)
 {
 	if (!G->mFastTextureAutoRestoreTouchedSlots || !data.fast_texture_restore_touched)
 		return;
@@ -955,9 +1009,26 @@ void HackerContext::RestoreFastTextureTouchedSlots(DrawContext &data)
 		mCurrentVertexBuffersBindings[slot].logical_resource_valid = backup.logical_resource_valid;
 	}
 
+	for (UINT slot = 0; slot < D3D11_PS_CS_UAV_REGISTER_COUNT; slot++) {
+		FastTextureUAVRestoreSlot &backup = data.fast_texture_cs_uav_restore[slot];
+		ID3D11UnorderedAccessView *view;
+		UINT initial_count = (UINT)-1;
+
+		if (!backup.valid)
+			continue;
+
+		view = backup.view;
+		mOrigContext1->CSSetUnorderedAccessViews(slot, 1, &view, &initial_count);
+		mCollectorCurrentCSUAV[slot].view = view;
+		mCollectorCurrentCSUAV[slot].resource = backup.resource;
+		mCollectorCurrentCSUAV[slot].hash = backup.hash;
+		mCollectorCurrentCSUAV[slot].hash_valid = backup.hash_valid;
+	}
+
 	for (UINT slot = 0; slot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; slot++) {
 		FastTextureSRVRestoreSlot &vs_backup = data.fast_texture_vs_restore[slot];
 		FastTextureSRVRestoreSlot &ps_backup = data.fast_texture_ps_restore[slot];
+		FastTextureSRVRestoreSlot &cs_backup = data.fast_texture_cs_restore[slot];
 		ID3D11ShaderResourceView *view;
 
 		if (vs_backup.valid) {
@@ -985,6 +1056,31 @@ void HackerContext::RestoreFastTextureTouchedSlots(DrawContext &data)
 			mFastCurrentPSSRV[slot].logical_resource = ps_backup.logical_resource;
 			mFastCurrentPSSRV[slot].logical_resource_valid = ps_backup.logical_resource_valid;
 		}
+
+		if (cs_backup.valid) {
+			view = cs_backup.view;
+			mOrigContext1->CSSetShaderResources(slot, 1, &view);
+			mCollectorCurrentCSSRV[slot].view = view;
+			mCollectorCurrentCSSRV[slot].resource = cs_backup.resource;
+			mCollectorCurrentCSSRV[slot].hash = cs_backup.hash;
+			mCollectorCurrentCSSRV[slot].hash_valid = cs_backup.hash_valid;
+			mCollectorCurrentCSSRV[slot].logical_hash = cs_backup.logical_hash;
+			mCollectorCurrentCSSRV[slot].logical_hash_valid = cs_backup.logical_hash_valid;
+			mCollectorCurrentCSSRV[slot].logical_resource = cs_backup.logical_resource;
+			mCollectorCurrentCSSRV[slot].logical_resource_valid = cs_backup.logical_resource_valid;
+		}
+	}
+
+	for (UINT slot = 0; slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; slot++) {
+		FastTextureCBRestoreSlot &backup = data.fast_texture_cs_cb_restore[slot];
+		ID3D11Buffer *buffer;
+
+		if (!backup.valid)
+			continue;
+
+		buffer = backup.buffer;
+		mOrigContext1->CSSetConstantBuffers(slot, 1, &buffer);
+		mCollectorCurrentCSCB[slot].buffer = buffer;
 	}
 
 	data.ClearFastTextureRestoreSlots();
@@ -1876,6 +1972,7 @@ void HackerContext::ProcessCollectorsAfterDispatch(DispatchContext *context)
 		bool built = BuildCollectorBoneAtlas(action.collector, action.group_resource);
 		if (built && !action.collector->post_command_list.commands.empty()) {
 			bool was_paused = mCollectorPaused;
+			FastTextureRestoreContext *old_restore_context = mFastTextureRestoreContext;
 			bool old_dynamic_active = false;
 			UINT old_dynamic_slot = 0;
 			bool dynamic_slot_initialized = false;
@@ -1893,8 +1990,15 @@ void HackerContext::ProcessCollectorsAfterDispatch(DispatchContext *context)
 							&context->call_info);
 				PushFastDynamicResourceSlot(dynamic_slot, &old_dynamic_active, &old_dynamic_slot);
 			}
+			if (G->mFastTextureAutoRestoreTouchedSlots)
+				mFastTextureRestoreContext = context;
 			RunCommandList(mHackerDevice, this, &action.collector->post_command_list,
 					&context->call_info, true);
+			if (G->mFastTextureAutoRestoreTouchedSlots) {
+				RestoreFastTextureTouchedSlots(*context);
+				if (mFastTextureRestoreContext == context)
+					mFastTextureRestoreContext = old_restore_context;
+			}
 			if (!action.collector->dynamic_mappings.empty()) {
 				PopFastDynamicResourceSlot(old_dynamic_active, old_dynamic_slot);
 				if (!dynamic_slot_initialized || !prev_copied) {

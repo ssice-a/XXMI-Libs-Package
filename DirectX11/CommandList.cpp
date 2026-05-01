@@ -5112,12 +5112,14 @@ bool ResourceCopyTarget::ParseTarget(const wchar_t *target,
 		return true;
 	}
 
-	if (length >= 9 && !wcsncmp(target, L"resource", 8)) {
+	if (length >= 9 && !_wcsnicmp(target, L"resource", 8)) {
 		// section name should already have been transformed to lower
 		// case from ParseCommandList, so our keys will be consistent
 		// in the unordered_map:
 		wstring resource_id(target);
 		wstring namespaced_section;
+
+		std::transform(resource_id.begin(), resource_id.end(), resource_id.begin(), ::towlower);
 
 		res = customResources.end();
 		if (get_namespaced_section_name_lower(&resource_id, ini_namespace, &namespaced_section))
