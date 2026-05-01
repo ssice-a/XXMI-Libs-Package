@@ -344,6 +344,7 @@ private:
 		uint32_t hash;
 		uint32_t logical_hash;
 		ID3D11Resource *logical_resource;
+		bool known;
 		bool hash_valid;
 		bool logical_hash_valid;
 		bool logical_resource_valid;
@@ -354,10 +355,12 @@ private:
 		ID3D11UnorderedAccessView *view;
 		ID3D11Resource *resource;
 		uint32_t hash;
+		bool known;
 		bool hash_valid;
 	} mCollectorCurrentCSUAV[D3D11_PS_CS_UAV_REGISTER_COUNT];
 	struct FastConstantBufferBinding {
 		ID3D11Buffer *buffer;
+		bool known;
 	} mCollectorCurrentCSCB[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
 	bool mCollectorPaused;
 	bool mFastDynamicResourceSlotActive;
@@ -367,17 +370,20 @@ private:
 	struct FastDynamicResourceTarget {
 		UINT current_slot;
 		UINT prev_slot;
+		unsigned last_seen_frame;
 		bool has_prev;
 
 		FastDynamicResourceTarget() :
 			current_slot(0),
 			prev_slot(0),
+			last_seen_frame(0),
 			has_prev(false)
 		{}
 
-		FastDynamicResourceTarget(UINT current_slot, UINT prev_slot, bool has_prev) :
+		FastDynamicResourceTarget(UINT current_slot, UINT prev_slot, unsigned last_seen_frame, bool has_prev) :
 			current_slot(current_slot),
 			prev_slot(prev_slot),
+			last_seen_frame(last_seen_frame),
 			has_prev(has_prev)
 		{}
 	};
@@ -419,7 +425,8 @@ private:
 	void AddFastDynamicResourceMapping(ID3D11Resource *source, CustomResource *resource,
 			UINT current_slot, UINT prev_slot, bool has_prev);
 	bool FindFastDynamicResourceMapping(ID3D11Resource *source, CustomResource *resource,
-			UINT *current_slot, UINT *prev_slot, bool *has_prev);
+			UINT *current_slot, UINT *prev_slot, bool *has_prev,
+			unsigned *last_seen_frame = NULL);
 	bool AllocateCollectorDynamicSlots(CollectorRule *collector, ID3D11Resource *group_resource,
 			UINT *current_slot, UINT *prev_slot, bool *has_prev);
 	void CommitCollectorDynamicMappings(CollectorRule *collector, UINT current_slot,

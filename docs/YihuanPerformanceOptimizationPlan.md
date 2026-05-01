@@ -221,19 +221,46 @@
 实施记录：
 
 - 2026-05-02：已实施第三刀第一版，Collector CS auto restore 改为 shadow backup。
-- `BackupFastTextureTouchedSlot()` 的 `cs-t`、`cs-u`、`cs-cb` 备份不再调用
-  `CSGetShaderResources`、`CSGetUnorderedAccessViews`、`CSGetConstantBuffers`。
-- CS SRV/UAV/CB 备份改为读取 `mCollectorCurrentCSSRV`、`mCollectorCurrentCSUAV`、
-  `mCollectorCurrentCSCB`。
+- `BackupFastTextureTouchedSlot()` 的 `cs-t`、`cs-u`、`cs-cb` 备份优先读取
+  `mCollectorCurrentCSSRV`、`mCollectorCurrentCSUAV`、`mCollectorCurrentCSCB`。
+- shadow 已知时不调用 D3D `CSGet*`。
+- shadow 未知但 command list 确实触碰该 CS 槽位时，只对该单槽位执行窄
+  `CSGetShaderResources`、`CSGetUnorderedAccessViews` 或 `CSGetConstantBuffers` 备份。
+  这是 correctness fallback，不回到全局 restore 扫描。
 - `ResourceCopyTarget::SetResource()` 中 `cs-cb` 和 `cs-u` 的提前返回路径已补充
   `SyncFastTextureSetResource()`，避免 command list 写入后 shadow 不更新。
 - `SyncFastTextureSetResource()` 已扩展到 `cs-t`、`cs-u`、`cs-cb`。
-- 缺少 shadow 时按当前 shadow 空值备份并最终恢复 null，不做 `CSGet*` fallback。
-  这是有意取舍：性能第一，漏追踪槽位应通过 watched slots / ini 结构修正，而不是在热路径兜底查询 D3D 状态。
+- 缺少 shadow 时不再把 unknown 当作 null；否则会清掉游戏原本继承的 CS 槽位。
+- 当前 fallback 只发生在 post run 真正写入该槽位时，成本与 touched slot 数量成正比。
 - 当前 parser 还没有递归预扫描 collector `post run` 的全部嵌套 command list touched slots；
   若某个游戏原本会在高位或低位 CS 槽位保留状态，而该槽位没有被 collector match/collect/post collect 覆盖，
   可能被恢复为 null。该问题已记录，后续如实际命中再做窄化 parser 预扫描。
 - Release x64 通过 MSBuild 构建，DLL 已复制到 `E:\yh\d3d11.dll`。
+
+正确性补充：
+
+- 2026-05-02：已确认上述风险不是纯性能问题，而是正确性问题。
+- Collector 的 `post run` 会通过嵌套 command list 写入 `cs-t1/t2/t3/t64/t65/t66`、`cs-u0/u1` 等槽位；
+  但 parser 目前主要只把 collector 的 match/collect/post collect 槽位加入 shadow。
+- 如果某个被 `post run` 写入的槽位没有 shadow，restore 不能把 unknown 当作 null 恢复。
+  否则会清掉游戏原本依赖继承的 CS 槽位。
+- 在 `FrameAnalysis-2026-05-02-044336` 中，后续原游戏 f33 dispatch 只重新绑定
+  `cs-u0/u1/t0`，低槽位 `cs-t1/t2/t3` 依赖之前的继承状态。
+  因此 collector post run 后错误清槽，会导致后续原生蒙皮输入缺失，出现模型部分消失。
+- 后续修复方向：
+  1. restore entry 必须区分 `known null` 与 `unknown`。
+  2. 只有 known backup 才允许恢复；unknown backup 默认不恢复，不能清槽。
+  3. parser 应递归预扫描 collector `post run` 的 command list touched slots，尽量把需要恢复的槽位提前纳入 shadow。
+  4. 若仍遇到 unknown，只对明确 touched 且必须恢复的槽位做窄 fallback，避免回到全局 `CSGet*`。
+
+`dynamic_prev` 实施记录：
+
+- 2026-05-02：`dynamic_prev` 改为通过游戏 previous resource pointer 查询历史 dynamic slot。
+- `mFastDynamicResourceMappings` 不再每帧整表清空，改为 TTL 历史表，当前 TTL 为 120 帧。
+- `dynamic` 仍要求映射来自当前帧，避免 collector 没跑时错误绑定 stale current。
+- `dynamic_prev` 允许查询 TTL 历史；找不到 previous pointer 映射时 fallback 到当前 dynamic slot，保证首帧或新 group 不空绑。
+- 日志中 `match dynamic_prev ... mapped=1` 表示 previous resource pointer 成功命中历史 slot；
+  `mapped=0` 表示 fallback 到当前 slot。
 
 ## 后续性能边界
 
