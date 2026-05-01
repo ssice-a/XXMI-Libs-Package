@@ -747,56 +747,110 @@ void FastTextureMatchOperation::run(CommandListState *state)
 void HackerContext::SyncFastTextureTrackedBinding(ResourceCopyTarget *dst, uint32_t logical_hash,
 		ID3D11Resource *logical_resource)
 {
-	ID3D11Buffer *buffer = NULL;
-	ID3D11ShaderResourceView *srv = NULL;
 	FastShaderResourceBinding *srv_binding = NULL;
-	UINT stride = 0;
-	UINT offset = 0;
 
 	switch (dst->type) {
 	case ResourceCopyTargetType::VERTEX_BUFFER:
 		if (dst->slot >= D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
 			return;
-		mOrigContext1->IAGetVertexBuffers(dst->slot, 1, &buffer, &stride, &offset);
-		mCurrentVertexBuffersBindings[dst->slot].buffer = buffer;
-		mCurrentVertexBuffersBindings[dst->slot].stride = stride;
-		mCurrentVertexBuffersBindings[dst->slot].offset = offset;
-		mCurrentVertexBuffersBindings[dst->slot].hash = 0;
-		mCurrentVertexBuffersBindings[dst->slot].hash_valid = false;
 		mCurrentVertexBuffersBindings[dst->slot].logical_hash = logical_hash;
 		mCurrentVertexBuffersBindings[dst->slot].logical_hash_valid = !!logical_hash;
 		mCurrentVertexBuffersBindings[dst->slot].logical_resource = logical_resource;
 		mCurrentVertexBuffersBindings[dst->slot].logical_resource_valid = !!logical_resource;
-		if (buffer)
-			buffer->Release();
 		break;
 	case ResourceCopyTargetType::SHADER_RESOURCE:
 		if (dst->slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
 			return;
 		switch (dst->shader_type) {
 		case L'v':
-			mOrigContext1->VSGetShaderResources(dst->slot, 1, &srv);
 			srv_binding = &mFastCurrentVSSRV[dst->slot];
 			break;
 		case L'p':
-			mOrigContext1->PSGetShaderResources(dst->slot, 1, &srv);
 			srv_binding = &mFastCurrentPSSRV[dst->slot];
+			break;
+		case L'c':
+			srv_binding = &mCollectorCurrentCSSRV[dst->slot];
 			break;
 		default:
 			break;
 		}
 		if (srv_binding) {
-			srv_binding->view = srv;
-			srv_binding->resource = NULL;
-			srv_binding->hash = 0;
-			srv_binding->hash_valid = false;
 			srv_binding->logical_hash = logical_hash;
 			srv_binding->logical_hash_valid = !!logical_hash;
 			srv_binding->logical_resource = logical_resource;
 			srv_binding->logical_resource_valid = !!logical_resource;
 		}
-		if (srv)
-			srv->Release();
+		break;
+	default:
+		break;
+	}
+}
+
+void HackerContext::SyncFastTextureSetResource(ResourceCopyTarget *dst, ID3D11Resource *res,
+		ID3D11View *view, UINT stride, UINT offset, DXGI_FORMAT format)
+{
+	FastShaderResourceBinding *srv_binding = NULL;
+
+	if (!dst)
+		return;
+
+	switch (dst->type) {
+	case ResourceCopyTargetType::INDEX_BUFFER:
+		mCurrentIndexBufferBinding.buffer = (ID3D11Buffer*)res;
+		mCurrentIndexBufferBinding.format = format;
+		mCurrentIndexBufferBinding.offset = offset;
+		mCurrentIndexBufferBinding.is_explicit = true;
+		break;
+	case ResourceCopyTargetType::VERTEX_BUFFER:
+		if (dst->slot >= D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
+			return;
+		mCurrentVertexBuffersBindings[dst->slot].buffer = (ID3D11Buffer*)res;
+		mCurrentVertexBuffersBindings[dst->slot].stride = stride;
+		mCurrentVertexBuffersBindings[dst->slot].offset = offset;
+		mCurrentVertexBuffersBindings[dst->slot].hash = 0;
+		mCurrentVertexBuffersBindings[dst->slot].hash_valid = false;
+		mCurrentVertexBuffersBindings[dst->slot].logical_hash = 0;
+		mCurrentVertexBuffersBindings[dst->slot].logical_hash_valid = false;
+		mCurrentVertexBuffersBindings[dst->slot].logical_resource = NULL;
+		mCurrentVertexBuffersBindings[dst->slot].logical_resource_valid = false;
+		break;
+	case ResourceCopyTargetType::SHADER_RESOURCE:
+		if (dst->slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+			return;
+		switch (dst->shader_type) {
+		case L'v':
+			srv_binding = &mFastCurrentVSSRV[dst->slot];
+			break;
+		case L'p':
+			srv_binding = &mFastCurrentPSSRV[dst->slot];
+			break;
+		case L'c':
+			srv_binding = &mCollectorCurrentCSSRV[dst->slot];
+			break;
+		default:
+			return;
+		}
+		srv_binding->view = (ID3D11ShaderResourceView*)view;
+		srv_binding->resource = res;
+		srv_binding->hash = 0;
+		srv_binding->hash_valid = false;
+		srv_binding->logical_hash = 0;
+		srv_binding->logical_hash_valid = false;
+		srv_binding->logical_resource = NULL;
+		srv_binding->logical_resource_valid = false;
+		break;
+	case ResourceCopyTargetType::UNORDERED_ACCESS_VIEW:
+		if (dst->shader_type != L'c' || dst->slot >= D3D11_PS_CS_UAV_REGISTER_COUNT)
+			return;
+		mCollectorCurrentCSUAV[dst->slot].view = (ID3D11UnorderedAccessView*)view;
+		mCollectorCurrentCSUAV[dst->slot].resource = res;
+		mCollectorCurrentCSUAV[dst->slot].hash = 0;
+		mCollectorCurrentCSUAV[dst->slot].hash_valid = false;
+		break;
+	case ResourceCopyTargetType::CONSTANT_BUFFER:
+		if (dst->shader_type != L'c' || dst->slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
+			return;
+		mCollectorCurrentCSCB[dst->slot].buffer = (ID3D11Buffer*)res;
 		break;
 	default:
 		break;
@@ -848,28 +902,23 @@ void HackerContext::BackupFastTextureTouchedSlot(wchar_t stage, UINT slot)
 		return;
 
 	if (stage == L'i') {
-		ID3D11Buffer *buffer = NULL;
-		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-		UINT offset = 0;
 		FastTextureIBRestoreSlot &backup = mFastTextureRestoreContext->fast_texture_ib_restore;
 
 		if (backup.valid)
 			return;
 
-		mOrigContext1->IAGetIndexBuffer(&buffer, &format, &offset);
 		backup.valid = true;
-		backup.buffer = buffer;
-		backup.format = format;
-		backup.offset = offset;
+		backup.buffer = mCurrentIndexBufferBinding.buffer;
+		if (backup.buffer)
+			backup.buffer->AddRef();
+		backup.format = mCurrentIndexBufferBinding.format;
+		backup.offset = mCurrentIndexBufferBinding.offset;
 		backup.is_explicit = mCurrentIndexBufferBinding.is_explicit;
 		mFastTextureRestoreContext->fast_texture_restore_touched = true;
 		return;
 	}
 
 	if (stage == L'b') {
-		ID3D11Buffer *buffer = NULL;
-		UINT stride = 0, offset = 0;
-
 		if (slot >= D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
 			return;
 
@@ -879,11 +928,12 @@ void HackerContext::BackupFastTextureTouchedSlot(wchar_t stage, UINT slot)
 		if (backup.valid)
 			return;
 
-		mOrigContext1->IAGetVertexBuffers(slot, 1, &buffer, &stride, &offset);
 		backup.valid = true;
-		backup.buffer = buffer;
-		backup.stride = stride;
-		backup.offset = offset;
+		backup.buffer = binding.buffer;
+		if (backup.buffer)
+			backup.buffer->AddRef();
+		backup.stride = binding.stride;
+		backup.offset = binding.offset;
 		backup.hash = binding.hash;
 		backup.hash_valid = binding.hash_valid;
 		backup.logical_hash = binding.logical_hash;
@@ -912,12 +962,9 @@ void HackerContext::BackupFastTextureTouchedSlot(wchar_t stage, UINT slot)
 		if (backup.valid)
 			return;
 
-		if (stage == L'v')
-			mOrigContext1->VSGetShaderResources(slot, 1, &view);
-		else if (stage == L'p')
-			mOrigContext1->PSGetShaderResources(slot, 1, &view);
-		else
-			mOrigContext1->CSGetShaderResources(slot, 1, &view);
+		view = binding.view;
+		if (view)
+			view->AddRef();
 
 		backup.valid = true;
 		backup.view = view;
@@ -944,9 +991,10 @@ void HackerContext::BackupFastTextureTouchedSlot(wchar_t stage, UINT slot)
 		if (backup.valid)
 			return;
 
-		mOrigContext1->CSGetUnorderedAccessViews(slot, 1, &view);
 		backup.valid = true;
-		backup.view = view;
+		backup.view = binding.view;
+		if (backup.view)
+			backup.view->AddRef();
 		backup.resource = binding.resource;
 		backup.hash = binding.hash;
 		backup.hash_valid = binding.hash_valid;
@@ -955,19 +1003,19 @@ void HackerContext::BackupFastTextureTouchedSlot(wchar_t stage, UINT slot)
 	}
 
 	if (stage == L'C') {
-		ID3D11Buffer *buffer = NULL;
-
 		if (slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
 			return;
 
 		FastTextureCBRestoreSlot &backup = mFastTextureRestoreContext->fast_texture_cs_cb_restore[slot];
+		FastConstantBufferBinding &binding = mCollectorCurrentCSCB[slot];
 
 		if (backup.valid)
 			return;
 
-		mOrigContext1->CSGetConstantBuffers(slot, 1, &buffer);
 		backup.valid = true;
-		backup.buffer = buffer;
+		backup.buffer = binding.buffer;
+		if (backup.buffer)
+			backup.buffer->AddRef();
 		mFastTextureRestoreContext->fast_texture_restore_touched = true;
 	}
 }
@@ -1602,6 +1650,32 @@ void HackerContext::TrackFastShaderResources(FastShaderResourceBinding *current_
 	}
 }
 
+void HackerContext::TrackFastShaderResourceRange(FastShaderResourceBinding *current_srvs,
+		UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews)
+{
+	UINT end = StartSlot + NumViews;
+
+	if (end > D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+		end = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+
+	for (UINT slot = StartSlot; slot < end; slot++) {
+		ID3D11ShaderResourceView *new_view = NULL;
+		FastShaderResourceBinding *binding = &current_srvs[slot];
+
+		if (ppShaderResourceViews)
+			new_view = ppShaderResourceViews[slot - StartSlot];
+
+		binding->view = new_view;
+		binding->resource = NULL;
+		binding->hash = 0;
+		binding->hash_valid = false;
+		binding->logical_hash = 0;
+		binding->logical_hash_valid = false;
+		binding->logical_resource = NULL;
+		binding->logical_resource_valid = false;
+	}
+}
+
 void HackerContext::TrackCollectorCSShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
 	if (G->mCollectors.empty())
@@ -1619,6 +1693,10 @@ void HackerContext::TrackCollectorCSShaderResources(UINT StartSlot, UINT NumView
 		mCollectorCurrentCSSRV[slot].resource = NULL;
 		mCollectorCurrentCSSRV[slot].hash = 0;
 		mCollectorCurrentCSSRV[slot].hash_valid = false;
+		mCollectorCurrentCSSRV[slot].logical_hash = 0;
+		mCollectorCurrentCSSRV[slot].logical_hash_valid = false;
+		mCollectorCurrentCSSRV[slot].logical_resource = NULL;
+		mCollectorCurrentCSSRV[slot].logical_resource_valid = false;
 	}
 }
 
@@ -2997,6 +3075,8 @@ STDMETHODIMP_(void) HackerContext::IASetVertexBuffers(THIS_
 	__in_ecount(NumBuffers)  const UINT *pOffsets)
 {
 	 mOrigContext1->IASetVertexBuffers(StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
+	 bool track_fast_restore_vb = G->mFastTextureAutoRestoreTouchedSlots &&
+		 !G->mFastTextureOverrideDrawIndexed.empty();
 
 	 // Register hashes of vertex buffers for browsing in Shader Hunting Mode.
 	 if (G->hunting == HUNTING_MODE_ENABLED) {
@@ -3017,7 +3097,7 @@ STDMETHODIMP_(void) HackerContext::IASetVertexBuffers(THIS_
 	 // Store raw binding for current vertex buffers. Usage:
 	 // 1. For vertex buffer region hashes support in Shader Hunting Mode (to calculate region hash in BeforeDraw, with its draw context).
 	 // 2. For fast TextureOverride static slot matching.
-	 if (G->track_region_hashes || !G->mFastTextureMatchVBSlots.empty()) {
+	 if (G->track_region_hashes || !G->mFastTextureMatchVBSlots.empty() || track_fast_restore_vb) {
 		 for (UINT i = StartSlot; (i < StartSlot + NumBuffers) && (i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT); i++) {
 			UINT idx = i - StartSlot;
 			if (ppVertexBuffers && ppVertexBuffers[idx]) {
@@ -4551,7 +4631,9 @@ STDMETHODIMP_(void) HackerContext::PSSetShaderResources(THIS_
 	/* [annotation] */
 	__in_ecount(NumViews) ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
-	if (!G->mFastTextureMatchPSSlots.empty())
+	if (G->mFastTextureAutoRestoreTouchedSlots && !G->mFastTextureOverrideDrawIndexed.empty())
+		TrackFastShaderResourceRange(mFastCurrentPSSRV, StartSlot, NumViews, ppShaderResourceViews);
+	else if (!G->mFastTextureMatchPSSlots.empty())
 		TrackFastShaderResources(mFastCurrentPSSRV, &G->mFastTextureMatchPSSlots,
 				StartSlot, NumViews, ppShaderResourceViews);
 	SetShaderResources<&ID3D11DeviceContext::PSSetShaderResources>(StartSlot, NumViews, ppShaderResourceViews);
@@ -4691,7 +4773,9 @@ STDMETHODIMP_(void) HackerContext::VSSetShaderResources(THIS_
 	/* [annotation] */
 	__in_ecount(NumViews) ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
-	if (!G->mFastTextureMatchVSSlots.empty())
+	if (G->mFastTextureAutoRestoreTouchedSlots && !G->mFastTextureOverrideDrawIndexed.empty())
+		TrackFastShaderResourceRange(mFastCurrentVSSRV, StartSlot, NumViews, ppShaderResourceViews);
+	else if (!G->mFastTextureMatchVSSlots.empty())
 		TrackFastShaderResources(mFastCurrentVSSRV, &G->mFastTextureMatchVSSlots,
 				StartSlot, NumViews, ppShaderResourceViews);
 	SetShaderResources<&ID3D11DeviceContext::VSSetShaderResources>(StartSlot, NumViews, ppShaderResourceViews);

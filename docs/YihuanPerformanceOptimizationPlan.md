@@ -115,7 +115,12 @@
 - `DrawContext` / `DispatchContext` 已不再继承 `FastTextureRestoreContext`。
 - draw 侧只在 fast TextureOverride 命中且 `auto_restore_touched_slots = 1` 时创建 restore scope。
 - collector post run 侧只在 post run 且 `auto_restore_touched_slots = 1` 时创建临时 restore scope。
-- Release x64 通过 MSBuild 构建，待游戏内空 ini 固定视角复测。
+- Release x64 通过 MSBuild 构建。
+- 游戏内空 ini 固定视角复测约 102.8fps，第一回归主因确认。
+- fast TextureOverride 的 exact draw key 建议单 owner：
+  - 同一个 `hash + match_first_index + match_index_count` 不应由多个 fast TextureOverride 同时抢占。
+  - 多个 owner 会让前一个 override 改过的槽位污染后一个 override 的 `match = 原始hash` 判断。
+  - 按性能第一原则，不在热路径做多 owner 兼容；冲突应由 ini/命名空间层解决。
 
 ## 第二回归：Draw 侧 Auto Restore 成本过高
 
@@ -157,6 +162,22 @@
 - `auto_restore_touched_slots = 0` 时，`04` 的回归不应出现。
 - `auto_restore_touched_slots = 1` 只在真正命中 fast override 时产生额外成本。
 
+实施记录：
+
+- 2026-05-02：已先实施 draw 侧 shadow backup 方案 A。
+- `BackupFastTextureTouchedSlot()` 的 `ib`、`vb`、`vs`、`ps` 备份不再调用
+  `IAGetIndexBuffer`、`IAGetVertexBuffers`、`VSGetShaderResources`、`PSGetShaderResources`。
+- 备份数据改为来自 `mCurrentIndexBufferBinding`、`mCurrentVertexBuffersBindings`、
+  `mFastCurrentVSSRV`、`mFastCurrentPSSRV`。
+- `ResourceCopyTarget::SetResource()` 在写入 `ib/vb/vs/ps` 后同步更新 shadow state；
+  因此即使两个 draw 之间游戏没有重新绑定槽位，后续备份/恢复仍能看到我们改过后的真实继承状态。
+- `SyncFastTextureTrackedBinding()` 不再反查 D3D 状态，只写 logical hash/resource。
+- 当 `auto_restore_touched_slots = 1` 且存在 fast TextureOverride 表时，
+  `IASetVertexBuffers`、`VSSetShaderResources`、`PSSetShaderResources` 会维护轻量 shadow；
+  这里只做指针赋值和失效 hash，不算 hash、不 AddRef、不 GetResource。
+- CS SRV/UAV/CB 的 post restore 仍保留在第三回归处理，不混入本次 draw 侧修复。
+- Release x64 通过 MSBuild 构建。
+
 ## 第三回归：Collector CS Auto Restore 成本过高
 
 `9531df78` 引入 Collector post run 的 CS 槽位恢复：
@@ -196,6 +217,23 @@
 
 - `06` 回到接近 `05_prev-copy`。
 - Collector post run 仍不污染原游戏后续 dispatch。
+
+实施记录：
+
+- 2026-05-02：已实施第三刀第一版，Collector CS auto restore 改为 shadow backup。
+- `BackupFastTextureTouchedSlot()` 的 `cs-t`、`cs-u`、`cs-cb` 备份不再调用
+  `CSGetShaderResources`、`CSGetUnorderedAccessViews`、`CSGetConstantBuffers`。
+- CS SRV/UAV/CB 备份改为读取 `mCollectorCurrentCSSRV`、`mCollectorCurrentCSUAV`、
+  `mCollectorCurrentCSCB`。
+- `ResourceCopyTarget::SetResource()` 中 `cs-cb` 和 `cs-u` 的提前返回路径已补充
+  `SyncFastTextureSetResource()`，避免 command list 写入后 shadow 不更新。
+- `SyncFastTextureSetResource()` 已扩展到 `cs-t`、`cs-u`、`cs-cb`。
+- 缺少 shadow 时按当前 shadow 空值备份并最终恢复 null，不做 `CSGet*` fallback。
+  这是有意取舍：性能第一，漏追踪槽位应通过 watched slots / ini 结构修正，而不是在热路径兜底查询 D3D 状态。
+- 当前 parser 还没有递归预扫描 collector `post run` 的全部嵌套 command list touched slots；
+  若某个游戏原本会在高位或低位 CS 槽位保留状态，而该槽位没有被 collector match/collect/post collect 覆盖，
+  可能被恢复为 null。该问题已记录，后续如实际命中再做窄化 parser 预扫描。
+- Release x64 通过 MSBuild 构建，DLL 已复制到 `E:\yh\d3d11.dll`。
 
 ## 后续性能边界
 

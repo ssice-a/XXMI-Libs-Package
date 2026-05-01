@@ -405,6 +405,8 @@ private:
 	void RestoreFastTextureTouchedSlots(FastTextureRestoreContext &data);
 	void TrackFastShaderResources(FastShaderResourceBinding *current_srvs, std::vector<UINT> *tracked_slots,
 			UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews);
+	void TrackFastShaderResourceRange(FastShaderResourceBinding *current_srvs,
+			UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews);
 	bool GetFastShaderResourceHash(FastShaderResourceBinding *binding, uint32_t *hash);
 	bool GetFastVertexBufferHash(VertexBufferBinding *binding, uint32_t *hash);
 	bool GetFastShaderResourceLogicalHash(FastShaderResourceBinding *binding, uint32_t *hash);
@@ -528,6 +530,8 @@ public:
 		const wchar_t *target, DXGI_FORMAT format, UINT stride, UINT offset) {};
 	CustomResource *ResolveActiveCustomResource(CustomResource *resource);
 	void BackupFastTextureTouchedTarget(ResourceCopyTarget *dst);
+	void SyncFastTextureSetResource(ResourceCopyTarget *dst, ID3D11Resource *res,
+			ID3D11View *view, UINT stride, UINT offset, DXGI_FORMAT format);
 	void ApplyFastTextureMatchCommand(wchar_t stage, FastTextureMatchOperation::MatchKind kind,
 			uint32_t match_hash,
 			ResourceCopyOperation *operation, CommandListState *state,

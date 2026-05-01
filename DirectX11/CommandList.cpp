@@ -5913,6 +5913,8 @@ void ResourceCopyTarget::SetResource(
 			return;
 		case L'c':
 			mOrigContext1->CSSetConstantBuffers(slot, 1, &buf);
+			if (state && state->mHackerContext)
+				state->mHackerContext->SyncFastTextureSetResource(this, res, view, stride, offset, format);
 			return;
 		default:
 			// Should not happen
@@ -6025,6 +6027,8 @@ void ResourceCopyTarget::SetResource(
 		case L'c':
 			// TODO: Allow pUAVInitialCounts to optionally be set
 			mOrigContext1->CSSetUnorderedAccessViews(slot, 1, &unordered_view, &uav_counter);
+			if (state && state->mHackerContext)
+				state->mHackerContext->SyncFastTextureSetResource(this, res, view, stride, offset, format);
 			return;
 		default:
 			// Should not happen
@@ -6099,6 +6103,9 @@ void ResourceCopyTarget::SetResource(
 		// set from elsewhere.
 		break;
 	}
+
+	if (state && state->mHackerContext)
+		state->mHackerContext->SyncFastTextureSetResource(this, res, view, stride, offset, format);
 }
 
 D3D11_BIND_FLAG ResourceCopyTarget::BindFlags(CommandListState *state, D3D11_RESOURCE_MISC_FLAG *misc_flags)
@@ -6177,7 +6184,7 @@ void ResourceCopyTarget::FindTextureOverrides(CommandListState *state, bool *res
 
 	// For vertex and index buffers the game may pack multiple meshes into
 	// one buffer and bind them at different offsets. In that case the base
-	// resource hash alone is not enough – we must use the same region data hash 
+	// resource hash alone is not enough - we must use the same region data hash
 	// that IASetVertexBuffers / IASetIndexBuffer computed and stored in 
 	// mCurrentVertexBuffers[] /mCurrentIndexBuffer, and that the hunting overlay displays.
 	// That way the hash the user copies from the overlay matches the one looked up
