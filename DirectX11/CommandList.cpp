@@ -2532,6 +2532,11 @@ CommandListState::CommandListState() :
 	this_target(NULL),
 	resource(NULL),
 	view(NULL),
+	fast_dynamic_vb_valid(false),
+	fast_dynamic_vb_slot(0),
+	fast_dynamic_vb_dynamic_slot(0),
+	fast_dynamic_vb_hash(0),
+	fast_dynamic_vb_resource(NULL),
 	post(false),
 	update_params(false),
 	cursor_mask_tex(NULL),
@@ -4202,7 +4207,8 @@ CustomResource::CustomResource() :
 	height_multiply(1.0f),
 	initial_data(NULL),
 	initial_data_size(0),
-	dynamic_slots(0)
+	dynamic_slots(0),
+	dynamic_prev_of(NULL)
 {}
 
 CustomResource::~CustomResource()
@@ -4259,6 +4265,7 @@ CustomResource *CustomResource::GetDynamicInstance(UINT slot)
 	instance->width_multiply = width_multiply;
 	instance->height_multiply = height_multiply;
 	instance->dynamic_slots = 0;
+	instance->dynamic_prev_of = dynamic_prev_of;
 	dynamic_instances[slot] = instance;
 	return instance;
 }
@@ -5876,6 +5883,9 @@ void ResourceCopyTarget::SetResource(
 	ID3D11UnorderedAccessView *unordered_view = NULL;
 	UINT uav_counter = -1; // TODO: Allow this to be set
 	int i;
+
+	if (state && state->mHackerContext)
+		state->mHackerContext->BackupFastTextureTouchedTarget(this);
 
 	switch(type) {
 	case ResourceCopyTargetType::CONSTANT_BUFFER:

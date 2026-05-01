@@ -1229,6 +1229,54 @@ void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, FastTextureMatch
 	}
 
 	for (UINT slot : *slots) {
+		if (kind == FastTextureMatchOperation::MatchKind::DYNAMIC_PREV) {
+			if (stage == L'b')
+				continue;
+			if (!state->fast_dynamic_vb_valid || !operation->src.custom_resource)
+				continue;
+			if (slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+				continue;
+			if (snapshot[slot].valid && !snapshot[slot].hash)
+				continue;
+			if (!snapshot[slot].valid) {
+				snapshot[slot].hash = 0;
+				if (stage == L'v')
+					GetFastShaderResourceLogicalHash(&mFastCurrentVSSRV[slot], &snapshot[slot].hash);
+				else
+					GetFastShaderResourceLogicalHash(&mFastCurrentPSSRV[slot], &snapshot[slot].hash);
+				snapshot[slot].valid = true;
+			}
+
+			hash = snapshot[slot].hash;
+			if (!hash || hash != state->fast_dynamic_vb_hash)
+				continue;
+			if (!ResolveFastTextureSlotResource(stage, slot, &slot_resource))
+				continue;
+			if (slot_resource == state->fast_dynamic_vb_resource)
+				continue;
+
+			dst = ResourceCopyTarget();
+			dst.type = ResourceCopyTargetType::SHADER_RESOURCE;
+			dst.shader_type = stage;
+			dst.slot = slot;
+
+			bool old_active;
+			UINT old_slot;
+			PushFastDynamicResourceSlot(state->fast_dynamic_vb_dynamic_slot, &old_active, &old_slot);
+			RunFastTextureResourceCopy(operation, &dst, state, hash, slot_resource);
+			PopFastDynamicResourceSlot(old_active, old_slot);
+
+			snapshot[slot].valid = true;
+			snapshot[slot].hash = 0;
+
+			if (G->analyse_frame)
+				FrameAnalysisLog("3DMigoto FastTextureOverride %S match %lc%ls%u dynamic_prev slot=%u hash=%08x source=0x%p vb=0x%p -> [%S]\n",
+						ini_line, stage, L"s-t", slot, state->fast_dynamic_vb_dynamic_slot,
+						hash, slot_resource, state->fast_dynamic_vb_resource,
+						operation->src.custom_resource->name.c_str());
+			continue;
+		}
+
 		if (kind == FastTextureMatchOperation::MatchKind::DYNAMIC) {
 			if (slot >= (UINT)(stage == L'b' ? D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT :
 						D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT))
@@ -1241,6 +1289,15 @@ void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, FastTextureMatch
 				continue;
 			if (!FindFastDynamicResourceMapping(slot_resource, operation->src.custom_resource, &dynamic_slot))
 				continue;
+			if (stage == L'b') {
+				hash = 0;
+				GetFastVertexBufferLogicalHash(&mCurrentVertexBuffersBindings[slot], &hash);
+				state->fast_dynamic_vb_valid = !!hash;
+				state->fast_dynamic_vb_slot = slot;
+				state->fast_dynamic_vb_dynamic_slot = dynamic_slot;
+				state->fast_dynamic_vb_hash = hash;
+				state->fast_dynamic_vb_resource = slot_resource;
+			}
 
 			dst = ResourceCopyTarget();
 			if (stage == L'b') {
@@ -1254,7 +1311,7 @@ void HackerContext::ApplyFastTextureMatchCommand(wchar_t stage, FastTextureMatch
 			bool old_active;
 			UINT old_slot;
 			PushFastDynamicResourceSlot(dynamic_slot, &old_active, &old_slot);
-			RunFastTextureResourceCopy(operation, &dst, state, 0, slot_resource);
+			RunFastTextureResourceCopy(operation, &dst, state, stage == L'b' ? hash : 0, slot_resource);
 			PopFastDynamicResourceSlot(old_active, old_slot);
 
 			snapshot[slot].valid = true;
@@ -1523,8 +1580,14 @@ void HackerContext::ProcessCollectorsBeforeDispatch(DispatchContext *context)
 
 		if (collector.frame_no != G->frame_no) {
 			ClearCollectorGroups(&collector);
+			for (auto state_it = collector.dynamic_slot_states.begin();
+					state_it != collector.dynamic_slot_states.end();) {
+				if (G->frame_no - state_it->second.last_seen_frame > 120)
+					state_it = collector.dynamic_slot_states.erase(state_it);
+				else
+					++state_it;
+			}
 			collector.frame_no = G->frame_no;
-			collector.next_dynamic_slot = 0;
 		}
 
 		matched = true;
@@ -1661,7 +1724,7 @@ fail:
 	return false;
 }
 
-UINT HackerContext::AllocateCollectorDynamicSlot(CollectorRule *collector)
+static UINT CollectorDynamicSlotCount(CollectorRule *collector)
 {
 	UINT slot_count = 0;
 
@@ -1677,7 +1740,44 @@ UINT HackerContext::AllocateCollectorDynamicSlot(CollectorRule *collector)
 	if (!slot_count)
 		return 0;
 
-	return collector->next_dynamic_slot++ % slot_count;
+	return slot_count;
+}
+
+UINT HackerContext::AllocateCollectorDynamicSlot(CollectorRule *collector, ID3D11Resource *group_resource,
+		bool *initialized)
+{
+	UINT slot_count = CollectorDynamicSlotCount(collector);
+	CollectorDynamicSlotState *state = NULL;
+
+	if (initialized)
+		*initialized = false;
+	if (!collector || !group_resource || !slot_count)
+		return 0;
+
+	state = &collector->dynamic_slot_states[group_resource];
+	if (state->last_seen_frame &&
+			state->slot < slot_count &&
+			G->frame_no - state->last_seen_frame <= 1) {
+		state->last_seen_frame = G->frame_no;
+		if (initialized)
+			*initialized = state->initialized;
+		return state->slot;
+	}
+
+	state->slot = collector->next_dynamic_slot++ % slot_count;
+	state->last_seen_frame = G->frame_no;
+	state->initialized = false;
+	return state->slot;
+}
+
+void HackerContext::MarkCollectorDynamicSlotInitialized(CollectorRule *collector, ID3D11Resource *group_resource)
+{
+	auto state_it = collector->dynamic_slot_states.find(group_resource);
+
+	if (state_it == collector->dynamic_slot_states.end())
+		return;
+	state_it->second.initialized = true;
+	state_it->second.last_seen_frame = G->frame_no;
 }
 
 void HackerContext::CommitCollectorDynamicMappings(CollectorRule *collector, UINT slot)
@@ -1703,6 +1803,70 @@ void HackerContext::CommitCollectorDynamicMappings(CollectorRule *collector, UIN
 	}
 }
 
+static bool CollectorUsesDynamicResource(CollectorRule *collector, CustomResource *resource)
+{
+	if (!collector || !resource)
+		return false;
+
+	for (auto &mapping : collector->dynamic_mappings) {
+		if (mapping.resource == resource)
+			return true;
+	}
+	return false;
+}
+
+bool HackerContext::CopyCollectorDynamicPrevResources(CollectorRule *collector, UINT slot,
+		DrawCallInfo *call_info)
+{
+	bool copied_all = true;
+	bool old_dynamic_active = false;
+	UINT old_dynamic_slot = 0;
+
+	if (!collector || G->mFastDynamicPrevResources.empty())
+		return true;
+
+	PushFastDynamicResourceSlot(slot, &old_dynamic_active, &old_dynamic_slot);
+	for (CustomResource *prev_resource : G->mFastDynamicPrevResources) {
+		CustomResource *current_resource = prev_resource ? prev_resource->dynamic_prev_of : NULL;
+		CustomResource *current_instance = NULL;
+		ResourceCopyOperation copy;
+		CommandListState state;
+
+		if (!prev_resource || !current_resource)
+			continue;
+		if (!CollectorUsesDynamicResource(collector, current_resource))
+			continue;
+
+		current_instance = current_resource->GetDynamicInstance(slot);
+		if (!current_instance || !current_instance->resource) {
+			copied_all = false;
+			continue;
+		}
+
+		state.mHackerDevice = mHackerDevice;
+		state.mHackerContext = this;
+		state.mOrigDevice1 = mOrigDevice1;
+		state.mOrigContext1 = mOrigContext1;
+		state.call_info = call_info;
+		state.post = true;
+
+		copy.src.type = ResourceCopyTargetType::CUSTOM_RESOURCE;
+		copy.src.custom_resource = current_resource;
+		copy.dst.type = ResourceCopyTargetType::CUSTOM_RESOURCE;
+		copy.dst.custom_resource = prev_resource;
+		copy.options = ResourceCopyOptions::COPY;
+		copy.ini_line = L"dynamic_prev = copy " + current_resource->name;
+		copy.run(&state);
+
+		if (G->analyse_frame)
+			FrameAnalysisLog("3DMigoto Collector [%S] dynamic prev slot=%u [%S] <- [%S]\n",
+					collector->ini_section.c_str(), slot,
+					prev_resource->name.c_str(), current_resource->name.c_str());
+	}
+	PopFastDynamicResourceSlot(old_dynamic_active, old_dynamic_slot);
+	return copied_all;
+}
+
 void HackerContext::ProcessCollectorsAfterDispatch(DispatchContext *context)
 {
 	if (context->collector_post_actions.empty())
@@ -1714,19 +1878,30 @@ void HackerContext::ProcessCollectorsAfterDispatch(DispatchContext *context)
 			bool was_paused = mCollectorPaused;
 			bool old_dynamic_active = false;
 			UINT old_dynamic_slot = 0;
-			UINT dynamic_slot = AllocateCollectorDynamicSlot(action.collector);
+			bool dynamic_slot_initialized = false;
+			bool prev_copied = true;
+			UINT dynamic_slot = AllocateCollectorDynamicSlot(action.collector, action.group_resource,
+					&dynamic_slot_initialized);
 			if (G->analyse_frame)
 				FrameAnalysisLog("3DMigoto Collector [%S] post run\n",
 						action.collector->ini_section.c_str());
 			mCollectorPaused = true;
 			if (!action.collector->dynamic_mappings.empty()) {
 				CommitCollectorDynamicMappings(action.collector, dynamic_slot);
+				if (dynamic_slot_initialized)
+					prev_copied = CopyCollectorDynamicPrevResources(action.collector, dynamic_slot,
+							&context->call_info);
 				PushFastDynamicResourceSlot(dynamic_slot, &old_dynamic_active, &old_dynamic_slot);
 			}
 			RunCommandList(mHackerDevice, this, &action.collector->post_command_list,
 					&context->call_info, true);
 			if (!action.collector->dynamic_mappings.empty()) {
 				PopFastDynamicResourceSlot(old_dynamic_active, old_dynamic_slot);
+				if (!dynamic_slot_initialized || !prev_copied) {
+					if (CopyCollectorDynamicPrevResources(action.collector, dynamic_slot,
+							&context->call_info))
+						MarkCollectorDynamicSlotInitialized(action.collector, action.group_resource);
+				}
 			}
 			mCollectorPaused = was_paused;
 		}

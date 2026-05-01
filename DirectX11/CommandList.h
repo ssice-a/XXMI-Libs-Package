@@ -62,6 +62,11 @@ public:
 	FastTextureMatchSlotSnapshot fast_match_vb_snapshot[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
 	FastTextureMatchSlotSnapshot fast_match_vs_snapshot[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
 	FastTextureMatchSlotSnapshot fast_match_ps_snapshot[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+	bool fast_dynamic_vb_valid;
+	UINT fast_dynamic_vb_slot;
+	UINT fast_dynamic_vb_dynamic_slot;
+	uint32_t fast_dynamic_vb_hash;
+	ID3D11Resource *fast_dynamic_vb_resource;
 
 	// TODO: Cursor info and resources would be better off being cached
 	// somewhere that is updated at most once per frame rather than once
@@ -533,6 +538,7 @@ public:
 	void *initial_data;
 	size_t initial_data_size;
 	int dynamic_slots;
+	CustomResource *dynamic_prev_of;
 	std::vector<CustomResource*> dynamic_instances;
 
 	CustomResource();
@@ -697,6 +703,7 @@ public:
 	enum class MatchKind {
 		HASH,
 		DYNAMIC,
+		DYNAMIC_PREV,
 	};
 
 	wchar_t stage;

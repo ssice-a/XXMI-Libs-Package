@@ -1788,11 +1788,14 @@ static void ParseResourceSections()
 	IniSections::iterator lower, upper, i;
 	wstring resource_id;
 	CustomResource *custom_resource;
+	ResourceCopyTarget target;
 	wchar_t setting[MAX_PATH], path[MAX_PATH];
 	wstring namespace_path;
+	wstring section_namespace;
 	bool found;
 
 	customResources.clear();
+	G->mFastDynamicPrevResources.clear();
 
 	lower = ini_sections.lower_bound(wstring(L"Resource"));
 	upper = prefix_upper_bound(ini_sections, wstring(L"Resource"));
@@ -1874,6 +1877,36 @@ static void ParseResourceSections()
 		}
 
 		ParseResourceInitialData(custom_resource, i->first.c_str());
+	}
+
+	for (i = lower; i != upper; i++) {
+		resource_id = i->first;
+		std::transform(resource_id.begin(), resource_id.end(), resource_id.begin(), ::towlower);
+		custom_resource = &customResources[resource_id];
+
+		if (!GetIniStringAndLog(i->first.c_str(), L"dynamic_prev_of", 0, setting, MAX_PATH))
+			continue;
+
+		target = ResourceCopyTarget();
+		section_namespace.clear();
+		get_section_namespace(i->first.c_str(), &section_namespace);
+		if (!target.ParseTarget(setting, true, &section_namespace) ||
+				target.type != ResourceCopyTargetType::CUSTOM_RESOURCE ||
+				!target.custom_resource) {
+			IniWarningW(L"dynamic_prev_of must reference a Resource\n - [%ls]\n", i->first.c_str());
+			continue;
+		}
+		if (custom_resource->dynamic_slots <= 0 || target.custom_resource->dynamic_slots <= 0) {
+			IniWarningW(L"dynamic_prev_of requires both Resources to define dynamic_slots\n - [%ls]\n",
+					i->first.c_str());
+			continue;
+		}
+		if (custom_resource->dynamic_slots != target.custom_resource->dynamic_slots)
+			IniWarningW(L"dynamic_prev_of Resources use different dynamic_slots counts\n - [%ls]\n",
+					i->first.c_str());
+
+		custom_resource->dynamic_prev_of = target.custom_resource;
+		G->mFastDynamicPrevResources.push_back(custom_resource);
 	}
 }
 
@@ -2950,9 +2983,18 @@ bool ParseCommandListFastTextureMatchCommand(const wchar_t *section,
 			goto bail;
 		}
 	} else if (!hash_token.compare(L"dynamic_prev")) {
-		IniWarningW(L"dynamic_prev match is not implemented yet; use dynamic for current-frame resources\n - [%ls]\n",
-				section);
-		goto bail;
+		operation->kind = FastTextureMatchOperation::MatchKind::DYNAMIC_PREV;
+		if (operation->stage != L'v') {
+			IniWarningW(L"dynamic_prev match is currently only supported on vs shader resources\n - [%ls]\n",
+					section);
+			goto bail;
+		}
+		if (source.type != ResourceCopyTargetType::CUSTOM_RESOURCE ||
+				!source.custom_resource || !source.custom_resource->dynamic_prev_of) {
+			IniWarningW(L"dynamic_prev match requires a Resource source with dynamic_prev_of\n - [%ls]\n",
+					section);
+			goto bail;
+		}
 	} else {
 		if (!parse_hex_uint32_token(hash_token, &hash)) {
 			IniWarningW(L"Invalid match hash \"%ls\"\n - [%ls]\n", hash_token.c_str(), section);
@@ -3295,6 +3337,7 @@ static void clear_collector_rule_runtime(CollectorRule *rule)
 			group.group_resource->Release();
 	}
 	rule->groups.clear();
+	rule->dynamic_slot_states.clear();
 }
 
 static void ParseCollectorSections()

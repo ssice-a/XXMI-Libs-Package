@@ -324,8 +324,12 @@ private:
 	void ClearFastDynamicResourceMappings();
 	void AddFastDynamicResourceMapping(ID3D11Resource *source, CustomResource *resource, UINT slot);
 	bool FindFastDynamicResourceMapping(ID3D11Resource *source, CustomResource *resource, UINT *slot);
-	UINT AllocateCollectorDynamicSlot(CollectorRule *collector);
+	UINT AllocateCollectorDynamicSlot(CollectorRule *collector, ID3D11Resource *group_resource,
+			bool *initialized);
 	void CommitCollectorDynamicMappings(CollectorRule *collector, UINT slot);
+	bool CopyCollectorDynamicPrevResources(CollectorRule *collector, UINT slot,
+			DrawCallInfo *call_info);
+	void MarkCollectorDynamicSlotInitialized(CollectorRule *collector, ID3D11Resource *group_resource);
 	void TrackCollectorCSShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews);
 	void TrackCollectorCSUnorderedAccessViews(UINT StartSlot, UINT NumUAVs, ID3D11UnorderedAccessView *const *ppUnorderedAccessViews);
 	void TrackCollectorCSConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers);

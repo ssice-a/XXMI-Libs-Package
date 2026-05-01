@@ -420,6 +420,18 @@ struct CollectorGroup {
 	{}
 };
 
+struct CollectorDynamicSlotState {
+	UINT slot;
+	unsigned last_seen_frame;
+	bool initialized;
+
+	CollectorDynamicSlotState() :
+		slot(0),
+		last_seen_frame(0),
+		initialized(false)
+	{}
+};
+
 struct CollectorRule {
 	std::wstring ini_section;
 	CollectorCSSlot group_slot;
@@ -431,6 +443,7 @@ struct CollectorRule {
 	CustomResource *atlas_resource;
 	CommandList post_command_list;
 	std::unordered_map<ID3D11Resource*, CollectorGroup> groups;
+	std::unordered_map<ID3D11Resource*, CollectorDynamicSlotState> dynamic_slot_states;
 	unsigned frame_no;
 	UINT next_dynamic_slot;
 	bool valid;
@@ -680,6 +693,7 @@ struct Globals
 	std::vector<UINT> mFastTextureMatchVSSlots;
 	std::vector<UINT> mFastTextureMatchPSSlots;
 	bool mFastTextureAutoRestoreTouchedSlots;
+	std::vector<CustomResource*> mFastDynamicPrevResources;
 	CollectorRules mCollectors;
 	std::vector<UINT> mCollectorCSSRVSlots;
 	std::vector<UINT> mCollectorCSUAVSlots;
