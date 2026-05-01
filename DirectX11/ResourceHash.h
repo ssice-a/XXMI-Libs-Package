@@ -298,6 +298,7 @@ struct ResourceHandleInfo
 	// of the resource contents.
 	bool cached_data_valid = false;
 	uint32_t cached_data_hash = 0;
+	unsigned collector_cb_last_seen_frame = 0;
 
 	void InitializeDataCache(size_t size);
 	void WriteDataCache(const void* src, size_t size);

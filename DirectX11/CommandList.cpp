@@ -2535,6 +2535,7 @@ CommandListState::CommandListState() :
 	fast_dynamic_vb_valid(false),
 	fast_dynamic_vb_slot(0),
 	fast_dynamic_vb_dynamic_slot(0),
+	fast_dynamic_vb_prev_dynamic_slot(0),
 	fast_dynamic_vb_hash(0),
 	fast_dynamic_vb_resource(NULL),
 	post(false),

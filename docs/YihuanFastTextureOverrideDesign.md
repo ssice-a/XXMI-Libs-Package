@@ -510,7 +510,7 @@ OP_RESTORE_TOUCHED_STATE
    - 同一 collector group 会尽量复用上一帧的 dynamic slot；短时间未出现的 group 会被清理。
    - 本帧 original resource pointer 映射每帧清空并重建；dynamic 输出池固定大小，超过 `dynamic_slots` 后按环形复用。
    - draw 智能绑定固定先查 dynamic match，再查 static hash match。
-   - 如果声明了 `dynamic_prev_of`，collector post run 会维护同 slot 的上一帧副本，用于 TAA previous position。
+   - 如果声明了 `dynamic_prev_of`，运行时按 collector group 维护 current/prev dynamic slot 双缓冲，用于 TAA previous position；不再执行 current -> prev 的 full copy。
 
 ## Collector 骨骼收集与 Palette 蒙皮
 
@@ -566,9 +566,9 @@ stride = 12
 - `dynamic_slots = 16` 表示这个 Resource 在 collector post context 内可以解析成 16 个运行时实例。
 - 动态实例懒创建，并复用该 Resource 自身的 desc/format/stride/override 配置。
 - collector 每个 group build 成功后分配一个 slot；post skin 写入该 slot，draw 侧按原游戏 resource pointer 找回同一个 slot。
-- `dynamic_prev_of = ResourceBoheOutPosition` 表示该 Resource 是 `ResourceBoheOutPosition`
-  的上一帧副本池。源码在 collector post run 前把当前 slot 的 current 拷到 prev；
-  第一次没有可用 prev 时，会在 post run 后用 current 初始化 prev。
+- `dynamic_prev_of = ResourceBoheOutPosition` 表示该 Resource 使用 `ResourceBoheOutPosition`
+  的上一帧 dynamic slot。源码按 collector group 轮换 current/prev slot；
+  第一次或 group 断帧后没有可用 prev 时，prev 退化为 current。
 - 普通静态资源继续使用原版 `[ResourceXXX]`，不需要声明动态语义。
 - 未进入 collector dynamic context 时，Resource 仍按普通固定资源语义工作。
 
@@ -895,7 +895,8 @@ match = vs, dynamic, ResourceBoheOutNormal
 drawindexed = auto
 ```
 
-`dynamic_prev` 不写 hash。它复用前一条 `vb dynamic` 命中的 slot，并扫描
+`dynamic_prev` 不写 hash。前一条 `vb dynamic` 会记录当前 draw 的 current/prev slot，
+`dynamic_prev` 使用其中的 prev slot，并扫描
 `match_vs_slots` 中逻辑 hash 等于原 VB、但底层 resource pointer 不等于原 VB 的槽位。
 这样不同 pass 里 previous position 不管落在 `vs-t4` 还是其他 VS SRV 槽，都能按内容匹配。
 
@@ -909,6 +910,8 @@ drawindexed = auto
 
 - `cs-cb0[0]` 必须确认为当前游戏管线下稳定的 segment key。
 - `cs-cb0[n]` 必须来自 CPU shadow，不能在 Dispatch 热路径做 staging copy / Map。
+- Collector CB shadow 只追踪绑定到 collector 关心 `cs-cb*` 槽位的 buffer；
+  `Map/Unmap/UpdateSubresource/Copy*` 对无关 CB 不更新 shadow，watched 标记默认保留 120 帧。
 - Collector v1 只覆盖普通 `CSSetConstantBuffers`；若游戏改用
   `CSSetConstantBuffers1` 和 `FirstConstant`，需要单独扩展 shadow offset 语义。
 - 同一 group 内 key 应唯一；重复 key 只表示覆盖同一段。
@@ -917,7 +920,7 @@ drawindexed = auto
 - build 失败、BoneAtlas 容量不足时，整组跳过，不建立映射。
 - `dynamic_slots` 按 collector group 尽量跨帧复用稳定 slot；新 group 超过 slot 数时仍会环形覆盖，所以 slot 数必须按目标同屏上限配置。
 - dynamic mapping 在 build 成功后、`post run` 前提交；这样可以先保存原游戏 `cs-u*` resource pointer，再让 `post run` 自由改写 CS 槽位。
-- `dynamic_prev_of` 依赖稳定 dynamic slot；如果同屏数超过 `dynamic_slots` 导致 slot 被覆盖，previous position 会退化为错误的上一实例。
+- `dynamic_prev_of` 依赖每个 collector group 的 current/prev dynamic slot；如果同屏数超过 `dynamic_slots` 导致 slot 被覆盖，previous position 会退化为错误的上一实例。
 - post skin 内部 dispatch 必须暂停 collector，避免递归收集自身。
 - post skin 修改的 CS 状态必须最小保存/恢复，只恢复实际 touched slots；当前实现受 `[FastTextureOverride] auto_restore_touched_slots` 控制，覆盖 Collector post run 中实际写入的 `cs-t/cs-u/cs-cb`。
 - PackPalette / BorrowF33 前必须处理 SRV/UAV 同 resource 读写冲突。
@@ -972,7 +975,7 @@ run = CommandList\NTMIv1\SkinFromBoundSlots
 2. 静态 `match = vb/vs/ps, hash, Resource` 智能槽位绑定。
 3. Collector v1：CS 槽位 hash + CB shadow 命中、`collect = write` 轻量收集、`post collect = build` 构建 BoneAtlas。
 4. `dynamic_slots` + `match = vb/vs/ps, dynamic, Resource`：同角色同屏时按原游戏 resource pointer 找回对应动态输出 slot。
-5. `dynamic_prev_of` + `match = vs, dynamic_prev, Resource`：collector post run 前后维护上一帧 position 副本，draw 侧按当前 VB dynamic slot 自动绑定 TAA previous position。
+5. `dynamic_prev_of` + `match = vs, dynamic_prev, Resource`：collector group 使用 current/prev dynamic slot 双缓冲，draw 侧按当前 VB dynamic slot 自动绑定 TAA previous position，不再做 full copy。
 6. NTMI Core：公共 BuildLocalT0 + SkinFromLocalT0 HLSL，角色 ini 只负责绑定 ABI 槽位和调用 `CommandList\NTMIv1\SkinFromBoundSlots`。
 
 还没有完成的关键能力：

@@ -65,6 +65,7 @@ public:
 	bool fast_dynamic_vb_valid;
 	UINT fast_dynamic_vb_slot;
 	UINT fast_dynamic_vb_dynamic_slot;
+	UINT fast_dynamic_vb_prev_dynamic_slot;
 	uint32_t fast_dynamic_vb_hash;
 	ID3D11Resource *fast_dynamic_vb_resource;
 

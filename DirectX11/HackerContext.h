@@ -347,7 +347,24 @@ private:
 	UINT mFastDynamicResourceSlot;
 	FastTextureRestoreContext *mFastTextureRestoreContext;
 	unsigned mFastDynamicResourceMappingFrameNo;
-	typedef std::unordered_map<CustomResource*, UINT> FastDynamicResourceTargets;
+	struct FastDynamicResourceTarget {
+		UINT current_slot;
+		UINT prev_slot;
+		bool has_prev;
+
+		FastDynamicResourceTarget() :
+			current_slot(0),
+			prev_slot(0),
+			has_prev(false)
+		{}
+
+		FastDynamicResourceTarget(UINT current_slot, UINT prev_slot, bool has_prev) :
+			current_slot(current_slot),
+			prev_slot(prev_slot),
+			has_prev(has_prev)
+		{}
+	};
+	typedef std::unordered_map<CustomResource*, FastDynamicResourceTarget> FastDynamicResourceTargets;
 	std::unordered_map<ID3D11Resource*, FastDynamicResourceTargets> mFastDynamicResourceMappings;
 	std::vector<ID3D11Resource *> mCurrentRenderTargets;
 	ID3D11Resource *mCurrentDepthTarget;
@@ -380,13 +397,14 @@ private:
 	void PopFastDynamicResourceSlot(bool old_active, UINT old_slot);
 	void ResetFastDynamicResourceMappingsForFrame();
 	void ClearFastDynamicResourceMappings();
-	void AddFastDynamicResourceMapping(ID3D11Resource *source, CustomResource *resource, UINT slot);
-	bool FindFastDynamicResourceMapping(ID3D11Resource *source, CustomResource *resource, UINT *slot);
-	UINT AllocateCollectorDynamicSlot(CollectorRule *collector, ID3D11Resource *group_resource,
-			bool *initialized);
-	void CommitCollectorDynamicMappings(CollectorRule *collector, UINT slot);
-	bool CopyCollectorDynamicPrevResources(CollectorRule *collector, UINT slot,
-			DrawCallInfo *call_info);
+	void AddFastDynamicResourceMapping(ID3D11Resource *source, CustomResource *resource,
+			UINT current_slot, UINT prev_slot, bool has_prev);
+	bool FindFastDynamicResourceMapping(ID3D11Resource *source, CustomResource *resource,
+			UINT *current_slot, UINT *prev_slot, bool *has_prev);
+	bool AllocateCollectorDynamicSlots(CollectorRule *collector, ID3D11Resource *group_resource,
+			UINT *current_slot, UINT *prev_slot, bool *has_prev);
+	void CommitCollectorDynamicMappings(CollectorRule *collector, UINT current_slot,
+			UINT prev_slot, bool has_prev);
 	void MarkCollectorDynamicSlotInitialized(CollectorRule *collector, ID3D11Resource *group_resource);
 	void TrackCollectorCSShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews);
 	void TrackCollectorCSUnorderedAccessViews(UINT StartSlot, UINT NumUAVs, ID3D11UnorderedAccessView *const *ppUnorderedAccessViews);

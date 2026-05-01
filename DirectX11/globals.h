@@ -421,13 +421,17 @@ struct CollectorGroup {
 };
 
 struct CollectorDynamicSlotState {
-	UINT slot;
+	UINT current_slot;
+	UINT prev_slot;
 	unsigned last_seen_frame;
+	bool has_prev;
 	bool initialized;
 
 	CollectorDynamicSlotState() :
-		slot(0),
+		current_slot(0),
+		prev_slot(0),
 		last_seen_frame(0),
+		has_prev(false),
 		initialized(false)
 	{}
 };
@@ -693,7 +697,6 @@ struct Globals
 	std::vector<UINT> mFastTextureMatchVSSlots;
 	std::vector<UINT> mFastTextureMatchPSSlots;
 	bool mFastTextureAutoRestoreTouchedSlots;
-	std::vector<CustomResource*> mFastDynamicPrevResources;
 	CollectorRules mCollectors;
 	std::vector<UINT> mCollectorCSSRVSlots;
 	std::vector<UINT> mCollectorCSUAVSlots;

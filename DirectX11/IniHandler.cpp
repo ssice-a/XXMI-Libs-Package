@@ -1795,7 +1795,6 @@ static void ParseResourceSections()
 	bool found;
 
 	customResources.clear();
-	G->mFastDynamicPrevResources.clear();
 
 	lower = ini_sections.lower_bound(wstring(L"Resource"));
 	upper = prefix_upper_bound(ini_sections, wstring(L"Resource"));
@@ -1906,7 +1905,6 @@ static void ParseResourceSections()
 					i->first.c_str());
 
 		custom_resource->dynamic_prev_of = target.custom_resource;
-		G->mFastDynamicPrevResources.push_back(custom_resource);
 	}
 }
 
@@ -3014,6 +3012,15 @@ bool ParseCommandListFastTextureMatchCommand(const wchar_t *section,
 			(source.custom_resource->bind_flags | dst.BindFlags(NULL, &misc_flags));
 		source.custom_resource->misc_flags = (D3D11_RESOURCE_MISC_FLAG)
 			(source.custom_resource->misc_flags | misc_flags);
+		if (operation->kind == FastTextureMatchOperation::MatchKind::DYNAMIC_PREV &&
+				source.custom_resource->dynamic_prev_of) {
+			D3D11_RESOURCE_MISC_FLAG prev_misc_flags = (D3D11_RESOURCE_MISC_FLAG)0;
+			CustomResource *current_resource = source.custom_resource->dynamic_prev_of;
+			current_resource->bind_flags = (D3D11_BIND_FLAG)
+				(current_resource->bind_flags | dst.BindFlags(NULL, &prev_misc_flags));
+			current_resource->misc_flags = (D3D11_RESOURCE_MISC_FLAG)
+				(current_resource->misc_flags | prev_misc_flags);
+		}
 	}
 
 	command_list->commands.push_back(std::shared_ptr<CommandListCommand>(operation));

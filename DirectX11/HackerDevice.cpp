@@ -2032,11 +2032,6 @@ STDMETHODIMP HackerDevice::CreateBuffer(THIS_
 			handle_info->data_hash = data_hash;
 			if (created_desc)
 				memcpy(&handle_info->descBuf, created_desc, sizeof(D3D11_BUFFER_DESC));
-			if (!G->mCollectors.empty() && created_desc &&
-					(created_desc->BindFlags & D3D11_BIND_CONSTANT_BUFFER) &&
-					pInitialData && pInitialData->pSysMem)
-				handle_info->WriteDataCache(pInitialData->pSysMem, created_desc->ByteWidth);
-
 		LeaveCriticalSection(&G->mResourcesLock);
 		EnterCriticalSectionPretty(&G->mCriticalSection);
 			// For stat collection and hash contamination tracking:
