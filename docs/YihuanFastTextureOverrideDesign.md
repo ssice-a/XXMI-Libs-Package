@@ -587,7 +587,8 @@ match_cs_u0_hash = 52a23f59
 collect = write, cs-t0, cs-cb0[1]
 
 if cs-cb0[1] == 50316 && cs-cb0[2] == 8666
-    post collect = build, ResourceBoheBoneAtlas, cs-u1:ResourceBoheOutPosition, cs-u1:ResourceBoheOutPositionVB, cs-u0:ResourceBoheOutNormal
+    post collect = build, ResourceBoheBoneAtlas
+    map = cs-u1:ResourceBoheOutPosition, cs-u1:ResourceBoheOutPositionVB, cs-u0:ResourceBoheOutNormal
     post run = CommandList_BoheSkinPost
 endif
 ```
@@ -601,7 +602,7 @@ endif
 - `cs-cb0[1]` 作为 segment key，`collect = write` 是 keyed overwrite。
 - `cs-cb0[1]` 与 `cs-cb0[2]` 的组合判断当前 dispatch 是否为这一轮结束段。
 - `collect` 在原 Dispatch 前执行，`post collect` / `post run` 在原 Dispatch 后执行。
-- `post collect = build, Atlas, cs-uN:ResourceXXX...` 在 build 成功后为当前 group 分配 dynamic slot，并建立原游戏输出 resource pointer 到动态输出 Resource slot 的映射。
+- `post collect = build, Atlas` 只负责构建 BoneAtlas；`map = cs-uN:ResourceXXX...` 负责声明原游戏输出 resource pointer 到动态输出 Resource slot 的映射。
 
 `Collector*` 是异环 fast path 新增 section，不是原版 `ShaderOverride`，
 也不是普通 `CommandList`。加载阶段应把这些声明编译成 native collector rule。
@@ -626,7 +627,8 @@ collect = 功能, 参数...
 ```ini
 collect = write, cs-t0, cs-cb0[0]
 pre collect = write, cs-t0, cs-cb0[0]
-post collect = build, ResourceBoheBoneAtlas, cs-u1:ResourceBoheOutPosition, cs-u0:ResourceBoheOutNormal
+post collect = build, ResourceBoheBoneAtlas
+map = cs-u1:ResourceBoheOutPosition, cs-u0:ResourceBoheOutNormal
 ```
 
 含义：
@@ -642,14 +644,15 @@ post collect = build, ResourceBoheBoneAtlas, cs-u1:ResourceBoheOutPosition, cs-u
 结束段后执行：
 
 ```ini
-post collect = build, ResourceBoheBoneAtlas, cs-u1:ResourceBoheOutPosition, cs-u0:ResourceBoheOutNormal
+post collect = build, ResourceBoheBoneAtlas
+map = cs-u1:ResourceBoheOutPosition, cs-u0:ResourceBoheOutNormal
 ```
 
 含义：
 
 - 只 build 当前 `group = ...` resource pointer 对应的 group。
 - 按 key 从小到大，把收集到的 `cs-t0` 源 buffer 整个连续复制到 `ResourceBoheBoneAtlas`。
-- build 成功后按 collector group 分配 dynamic slot，并把 `cs-u1` / `cs-u0` 当前底层 resource pointer 映射到声明的动态输出 Resource。
+- build 成功后按 collector group 分配 dynamic slot，并按 `map = ...` 把 `cs-u1` / `cs-u0` 当前底层 resource pointer 映射到声明的动态输出 Resource。
 - build 成功后才执行 `post run`；build 失败会清理当前 group，且不执行 `post run`。
 
 `collect` / `pre collect` / `post collect` 只允许出现在 `Collector*` fast section 内。它们不进入
@@ -827,7 +830,8 @@ match_cs_u0_hash = 52a23f59
 collect = write, cs-t0, cs-cb0[1]
 
 if cs-cb0[1] == 50316 && cs-cb0[2] == 8666
-    post collect = build, ResourceBoheBoneAtlas, cs-u1:ResourceBoheOutPosition, cs-u0:ResourceBoheOutNormal
+    post collect = build, ResourceBoheBoneAtlas
+    map = cs-u1:ResourceBoheOutPosition, cs-u0:ResourceBoheOutNormal
     post run = CommandList_BoheSkinPost
 endif
 ```

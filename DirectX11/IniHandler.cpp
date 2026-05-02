@@ -99,6 +99,11 @@ static bool whitelisted_duplicate_key(const wchar_t *section, const wchar_t *key
 	if (!_wcsicmp(section, L"include"))
 		return true;
 
+	if (!_wcsnicmp(section, L"Collector", 9)) {
+		if (!_wcsicmp(key, L"map") || !_wcsicmp(key, L"post map"))
+			return true;
+	}
+
 	return false;
 }
 
@@ -3226,6 +3231,44 @@ static bool parse_collector_collect(const wchar_t *section, const std::wstring &
 	return true;
 }
 
+static bool parse_collector_dynamic_mapping(const wchar_t *section,
+		const std::wstring &mapping_token_raw, const std::wstring *ini_namespace,
+		CollectorRule *rule)
+{
+	std::wstring mapping_token = trim_wstring(mapping_token_raw);
+	size_t colon = mapping_token.find(L':');
+	CollectorDynamicMapping mapping;
+	ResourceCopyTarget target;
+	std::wstring resource_token;
+
+	if (mapping_token.empty())
+		return true;
+
+	if (colon == std::wstring::npos) {
+		IniWarningW(L"Invalid collector map \"%ls\"; expected cs-uN:ResourceXXX\n - [%ls]\n",
+				mapping_token.c_str(), section);
+		return false;
+	}
+	if (!parse_collector_cs_slot(mapping_token.substr(0, colon), &mapping.source) ||
+			mapping.source.type != L'u') {
+		IniWarningW(L"Invalid collector map source \"%ls\"; expected cs-uN\n - [%ls]\n",
+				trim_wstring(mapping_token.substr(0, colon)).c_str(), section);
+		return false;
+	}
+	resource_token = trim_wstring(mapping_token.substr(colon + 1));
+	std::transform(resource_token.begin(), resource_token.end(), resource_token.begin(), ::towlower);
+	if (!target.ParseTarget(resource_token.c_str(), false, ini_namespace) ||
+			target.type != ResourceCopyTargetType::CUSTOM_RESOURCE) {
+		IniWarningW(L"Invalid collector map resource \"%ls\"\n - [%ls]\n",
+				trim_wstring(mapping_token.substr(colon + 1)).c_str(), section);
+		return false;
+	}
+	mapping.resource = target.custom_resource;
+	rule->dynamic_mappings.push_back(mapping);
+	watch_collector_slot(mapping.source);
+	return true;
+}
+
 static bool parse_collector_post_collect(const wchar_t *section, const std::wstring &val,
 		const std::wstring *ini_namespace, CollectorRule *rule)
 {
@@ -3236,7 +3279,7 @@ static bool parse_collector_post_collect(const wchar_t *section, const std::wstr
 	ResourceCopyTarget atlas;
 
 	if (tokens.size() < 2) {
-		IniWarningW(L"Invalid post collect syntax, expected: post collect = build, ResourceXXX[, cs-uN:ResourceXXX]\n - [%ls]\n", section);
+		IniWarningW(L"Invalid post collect syntax, expected: post collect = build, ResourceXXX\n - [%ls]\n", section);
 		return false;
 	}
 
@@ -3257,33 +3300,26 @@ static bool parse_collector_post_collect(const wchar_t *section, const std::wstr
 
 	rule->atlas_resource = atlas.custom_resource;
 	for (size_t i = 2; i < tokens.size(); i++) {
-		std::wstring mapping_token = trim_wstring(tokens[i]);
-		size_t colon = mapping_token.find(L':');
-		CollectorDynamicMapping mapping;
-		ResourceCopyTarget target;
+		if (!parse_collector_dynamic_mapping(section, tokens[i], ini_namespace, rule))
+			return false;
+	}
+	return true;
+}
 
-		if (colon == std::wstring::npos) {
-			IniWarningW(L"Invalid dynamic collector mapping \"%ls\"; expected cs-uN:ResourceXXX\n - [%ls]\n",
-					mapping_token.c_str(), section);
+static bool parse_collector_map(const wchar_t *section, const std::wstring &val,
+		const std::wstring *ini_namespace, CollectorRule *rule)
+{
+	std::wstring token_string = val;
+	std::vector<std::wstring> tokens = split_string(&token_string, L',');
+
+	if (tokens.empty()) {
+		IniWarningW(L"Invalid collector map syntax, expected: map = cs-uN:ResourceXXX[, cs-uN:ResourceXXX]\n - [%ls]\n", section);
+		return false;
+	}
+
+	for (auto &token : tokens) {
+		if (!parse_collector_dynamic_mapping(section, token, ini_namespace, rule))
 			return false;
-		}
-		if (!parse_collector_cs_slot(mapping_token.substr(0, colon), &mapping.source) ||
-				mapping.source.type != L'u') {
-			IniWarningW(L"Invalid dynamic collector source \"%ls\"; expected cs-uN\n - [%ls]\n",
-					trim_wstring(mapping_token.substr(0, colon)).c_str(), section);
-			return false;
-		}
-		resource_token = trim_wstring(mapping_token.substr(colon + 1));
-		std::transform(resource_token.begin(), resource_token.end(), resource_token.begin(), ::towlower);
-		if (!target.ParseTarget(resource_token.c_str(), false, ini_namespace) ||
-				target.type != ResourceCopyTargetType::CUSTOM_RESOURCE) {
-			IniWarningW(L"Invalid dynamic collector resource \"%ls\"\n - [%ls]\n",
-					trim_wstring(mapping_token.substr(colon + 1)).c_str(), section);
-			return false;
-		}
-		mapping.resource = target.custom_resource;
-		rule->dynamic_mappings.push_back(mapping);
-		watch_collector_slot(mapping.source);
 	}
 	return true;
 }
@@ -3413,6 +3449,13 @@ static void ParseCollectorSections()
 				if (!in_if)
 					IniWarningW(L"post collect outside collector if block\n - [%ls]\n", id);
 				valid = parse_collector_post_collect(id, line.second, &line.ini_namespace, &rule) && valid;
+				continue;
+			}
+
+			if (!key_lower.compare(L"map") || !key_lower.compare(L"post map")) {
+				if (!in_if)
+					IniWarningW(L"collector map outside collector if block\n - [%ls]\n", id);
+				valid = parse_collector_map(id, line.second, &line.ini_namespace, &rule) && valid;
 				continue;
 			}
 
