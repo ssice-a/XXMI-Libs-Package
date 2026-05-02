@@ -3086,14 +3086,22 @@ static void parse_fast_texture_slot_list(const wchar_t *key, std::vector<UINT> *
 
 static void ParseFastTextureOverrideSection()
 {
+	bool deprecated_restore_found = false;
+
 	parse_fast_texture_slot_list(L"match_vb_slots", &G->mFastTextureMatchVBSlots,
 			D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - 1);
 	parse_fast_texture_slot_list(L"match_vs_slots", &G->mFastTextureMatchVSSlots,
 			D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1);
 	parse_fast_texture_slot_list(L"match_ps_slots", &G->mFastTextureMatchPSSlots,
 			D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1);
-	G->mFastTextureAutoRestoreTouchedSlots =
-		GetIniBool(L"FastTextureOverride", L"auto_restore_touched_slots", false, NULL);
+	GetIniBool(L"FastTextureOverride", L"auto_restore_touched_slots", false,
+			&deprecated_restore_found, false);
+	if (deprecated_restore_found)
+		IniWarningW(L"Deprecated key ignored: auto_restore_touched_slots. Use auto_restore_draw_slots and auto_restore_dispatch_slots instead.\n - [FastTextureOverride]\n");
+	G->mFastTextureAutoRestoreDrawSlots =
+		GetIniBool(L"FastTextureOverride", L"auto_restore_draw_slots", false, NULL);
+	G->mFastTextureAutoRestoreDispatchSlots =
+		GetIniBool(L"FastTextureOverride", L"auto_restore_dispatch_slots", false, NULL);
 }
 
 static bool parse_collector_cs_slot(const std::wstring &token, CollectorCSSlot *slot)

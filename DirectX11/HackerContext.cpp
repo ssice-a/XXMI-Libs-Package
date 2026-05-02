@@ -901,7 +901,7 @@ void HackerContext::BackupFastTextureTouchedTarget(ResourceCopyTarget *dst)
 
 void HackerContext::BackupFastTextureTouchedSlot(wchar_t stage, UINT slot)
 {
-	if (!G->mFastTextureAutoRestoreTouchedSlots || !mFastTextureRestoreContext)
+	if (!mFastTextureRestoreContext || !mFastTextureRestoreContext->AllowsStage(stage))
 		return;
 
 	if (stage == L'i') {
@@ -1049,7 +1049,7 @@ void HackerContext::BackupFastTextureTouchedSlot(wchar_t stage, UINT slot)
 
 void HackerContext::RestoreFastTextureTouchedSlots(FastTextureRestoreContext &data)
 {
-	if (!G->mFastTextureAutoRestoreTouchedSlots || !data.fast_texture_restore_touched)
+	if (!data.fast_texture_restore_touched)
 		return;
 
 	if (data.fast_texture_ib_restore.valid) {
@@ -2292,8 +2292,8 @@ void HackerContext::ProcessCollectorsAfterDispatch(DispatchContext *context)
 						dynamic_has_prev);
 				PushFastDynamicResourceSlot(dynamic_slot, &old_dynamic_active, &old_dynamic_slot);
 			}
-			if (G->mFastTextureAutoRestoreTouchedSlots) {
-				restore_context = new FastTextureRestoreContext();
+			if (G->mFastTextureAutoRestoreDispatchSlots) {
+				restore_context = new FastTextureRestoreContext(false, true);
 				mFastTextureRestoreContext = restore_context;
 			}
 			RunCommandList(mHackerDevice, this, &action.collector->post_command_list,
@@ -2364,9 +2364,9 @@ void HackerContext::ProcessFastTextureOverridesBeforeDraw(DrawContext &data)
 		if (!texture_override_matches_draw_info(candidate->texture_override, &data.call_info))
 			continue;
 
-		if (G->mFastTextureAutoRestoreTouchedSlots) {
+		if (G->mFastTextureAutoRestoreDrawSlots) {
 			if (!data.fast_texture_restore_context) {
-				data.fast_texture_restore_context = new FastTextureRestoreContext();
+				data.fast_texture_restore_context = new FastTextureRestoreContext(true, false);
 				data.old_fast_texture_restore_context = mFastTextureRestoreContext;
 			}
 			mFastTextureRestoreContext = data.fast_texture_restore_context;
@@ -2577,7 +2577,7 @@ void HackerContext::AfterDraw(DrawContext &data)
 	if (data.call_info.skip)
 		Profiling::skipped_draw_calls++;
 
-	if (data.fast_texture_restore_context && G->mFastTextureAutoRestoreTouchedSlots)
+	if (data.fast_texture_restore_context)
 		mFastTextureRestoreContext = data.fast_texture_restore_context;
 
 	for (post_command = data.texture_override_post_commands.begin();
@@ -3168,7 +3168,7 @@ STDMETHODIMP_(void) HackerContext::IASetVertexBuffers(THIS_
 	__in_ecount(NumBuffers)  const UINT *pOffsets)
 {
 	 mOrigContext1->IASetVertexBuffers(StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
-	 bool track_fast_restore_vb = G->mFastTextureAutoRestoreTouchedSlots &&
+	 bool track_fast_restore_vb = G->mFastTextureAutoRestoreDrawSlots &&
 		 !G->mFastTextureOverrideDrawIndexed.empty();
 
 	 // Register hashes of vertex buffers for browsing in Shader Hunting Mode.
@@ -4736,7 +4736,7 @@ STDMETHODIMP_(void) HackerContext::PSSetShaderResources(THIS_
 	/* [annotation] */
 	__in_ecount(NumViews) ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
-	if (G->mFastTextureAutoRestoreTouchedSlots && !G->mFastTextureOverrideDrawIndexed.empty())
+	if (G->mFastTextureAutoRestoreDrawSlots && !G->mFastTextureOverrideDrawIndexed.empty())
 		TrackFastShaderResourceRange(mFastCurrentPSSRV, StartSlot, NumViews, ppShaderResourceViews);
 	else if (!G->mFastTextureMatchPSSlots.empty())
 		TrackFastShaderResources(mFastCurrentPSSRV, &G->mFastTextureMatchPSSlots,
@@ -4878,7 +4878,7 @@ STDMETHODIMP_(void) HackerContext::VSSetShaderResources(THIS_
 	/* [annotation] */
 	__in_ecount(NumViews) ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
-	if (G->mFastTextureAutoRestoreTouchedSlots && !G->mFastTextureOverrideDrawIndexed.empty())
+	if (G->mFastTextureAutoRestoreDrawSlots && !G->mFastTextureOverrideDrawIndexed.empty())
 		TrackFastShaderResourceRange(mFastCurrentVSSRV, StartSlot, NumViews, ppShaderResourceViews);
 	else if (!G->mFastTextureMatchVSSlots.empty())
 		TrackFastShaderResources(mFastCurrentVSSRV, &G->mFastTextureMatchVSSlots,

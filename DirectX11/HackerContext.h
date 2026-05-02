@@ -164,6 +164,8 @@ struct FastTextureCBRestoreSlot
 struct FastTextureRestoreContext
 {
 	bool fast_texture_restore_touched;
+	bool restore_draw_slots;
+	bool restore_dispatch_slots;
 	FastTextureIBRestoreSlot fast_texture_ib_restore;
 	FastTextureVBRestoreSlot fast_texture_vb_restore[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
 	FastTextureSRVRestoreSlot fast_texture_vs_restore[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
@@ -172,8 +174,10 @@ struct FastTextureRestoreContext
 	FastTextureUAVRestoreSlot fast_texture_cs_uav_restore[D3D11_PS_CS_UAV_REGISTER_COUNT];
 	FastTextureCBRestoreSlot fast_texture_cs_cb_restore[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
 
-	FastTextureRestoreContext() :
-		fast_texture_restore_touched(false)
+	FastTextureRestoreContext(bool draw_slots = false, bool dispatch_slots = false) :
+		fast_texture_restore_touched(false),
+		restore_draw_slots(draw_slots),
+		restore_dispatch_slots(dispatch_slots)
 	{}
 
 	~FastTextureRestoreContext()
@@ -196,6 +200,15 @@ struct FastTextureRestoreContext
 		for (UINT i = 0; i < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; i++)
 			fast_texture_cs_cb_restore[i].Clear();
 		fast_texture_restore_touched = false;
+	}
+
+	bool AllowsStage(wchar_t stage) const
+	{
+		if (stage == L'i' || stage == L'b' || stage == L'v' || stage == L'p')
+			return restore_draw_slots;
+		if (stage == L'c' || stage == L'u' || stage == L'C')
+			return restore_dispatch_slots;
+		return false;
 	}
 };
 

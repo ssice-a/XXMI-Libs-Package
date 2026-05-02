@@ -55,7 +55,7 @@
 - `d89fa303` 的 `DrawContext` 增加了 VB/VS/PS restore 数组，并在析构时调用
   `ClearFastTextureRestoreSlots()`。
 - 每个 `Draw` / `DrawIndexed` 都会创建一个栈上的 `DrawContext`。
-- 即使 ini 全关、`auto_restore_touched_slots` 没启用、没有任何 fast override 命中，也会付出
+- 即使 ini 全关、`auto_restore_draw_slots` 没启用、没有任何 fast override 命中，也会付出
   `DrawContext` 变大、缓存污染、析构逐槽 `Clear()` 的成本。
 
 这解释了为什么第一刀能在空 ini 固定视角下直接从约 103fps 掉到约 75fps：它不是 GPU copy，
@@ -83,8 +83,8 @@
 0. 先拆 restore context：
    - `DrawContext` 不再继承或内嵌 restore 槽位数组。
    - `DispatchContext` 不再继承或内嵌 restore 槽位数组。
-   - `mFastTextureRestoreContext` 只在 `auto_restore_touched_slots = 1` 且已经进入 fast override /
-     collector post run 作用域时指向一个懒创建对象。
+   - `mFastTextureRestoreContext` 只在 `auto_restore_draw_slots = 1` 且已经进入 fast override
+     作用域时指向一个懒创建对象。
    - 无命中、无自动恢复、空 ini 的 draw 路径不创建、不清理 restore 数组。
 1. 增加全局布尔：
    - `G->mFastDynamicResourcesEnabled`
@@ -113,8 +113,8 @@
 
 - 2026-05-02：已先实施 restore context 懒作用域化。
 - `DrawContext` / `DispatchContext` 已不再继承 `FastTextureRestoreContext`。
-- draw 侧只在 fast TextureOverride 命中且 `auto_restore_touched_slots = 1` 时创建 restore scope。
-- collector post run 侧只在 post run 且 `auto_restore_touched_slots = 1` 时创建临时 restore scope。
+- draw 侧只在 fast TextureOverride 命中且 `auto_restore_draw_slots = 1` 时创建 restore scope。
+- collector post run 侧的自动恢复已拆到 `auto_restore_dispatch_slots`，默认关闭。
 - Release x64 通过 MSBuild 构建。
 - 游戏内空 ini 固定视角复测约 102.8fps，第一回归主因确认。
 - fast TextureOverride 的 exact draw key 建议单 owner：
@@ -154,13 +154,14 @@
 3. 改为在 fast action 执行器外层包装：
    - 执行 `match = ...`、`ib = ...`、`vb = ...` 等会触碰 pipeline slot 的命令前，显式 backup。
    - 纯 `ResourceA = copy ResourceB` 不触碰 pipeline slot，不 backup。
-4. 对 draw 侧自动恢复继续由 `[FastTextureOverride] auto_restore_touched_slots = 1` 控制。
-5. 如果后续保留普通 command list 自动恢复，应单独加更窄的开关，不复用 fast override 开关。
+4. 对 draw 侧自动恢复继续由 `[FastTextureOverride] auto_restore_draw_slots = 1` 控制。
+5. Collector/dispatch 恢复拆到独立开关 `auto_restore_dispatch_slots`，默认严格关闭；旧键
+   `auto_restore_touched_slots` 废弃并忽略。
 
 验收目标：
 
-- `auto_restore_touched_slots = 0` 时，`04` 的回归不应出现。
-- `auto_restore_touched_slots = 1` 只在真正命中 fast override 时产生额外成本。
+- `auto_restore_draw_slots = 0` 时，`04` 的回归不应出现。
+- `auto_restore_draw_slots = 1` 只在真正命中 fast override 时产生额外成本。
 
 实施记录：
 
@@ -172,7 +173,7 @@
 - `ResourceCopyTarget::SetResource()` 在写入 `ib/vb/vs/ps` 后同步更新 shadow state；
   因此即使两个 draw 之间游戏没有重新绑定槽位，后续备份/恢复仍能看到我们改过后的真实继承状态。
 - `SyncFastTextureTrackedBinding()` 不再反查 D3D 状态，只写 logical hash/resource。
-- 当 `auto_restore_touched_slots = 1` 且存在 fast TextureOverride 表时，
+- 当 `auto_restore_draw_slots = 1` 且存在 fast TextureOverride 表时，
   `IASetVertexBuffers`、`VSSetShaderResources`、`PSSetShaderResources` 会维护轻量 shadow；
   这里只做指针赋值和失效 hash，不算 hash、不 AddRef、不 GetResource。
 - CS SRV/UAV/CB 的 post restore 仍保留在第三回归处理，不混入本次 draw 侧修复。
@@ -194,11 +195,11 @@
 
 说明第三段回归主要来自 CS restore，而不是 prev-copy。
 
-优化原则：
+最终原则：
 
-- Collector post run 的临时槽位应尽量不靠 `CSGet*` 查询恢复。
-- 能由我们自己的 shadow state 恢复的，不调用 D3D `Get`。
-- post run 使用的 CS 槽位应高度固定，最好由 collector/parser 预先知道。
+- 当断即断，Collector/dispatch CS 自动恢复默认关闭，生产路径不依赖 `CSGet*` 或 shadow 恢复。
+- `auto_restore_dispatch_slots` 仅保留为实验/调试开关，默认 `0`；ini 未写时也视为关闭。
+- Collector post run 使用 NTMI Core 私有高位槽位，并在 command list 末尾显式 `null` 清空。
 
 建议方案：
 
@@ -240,7 +241,7 @@
 正确性补充：
 
 - 2026-05-02：已确认上述风险不是纯性能问题，而是正确性问题。
-- Collector 的 `post run` 会通过嵌套 command list 写入 `cs-t1/t2/t3/t64/t65/t66`、`cs-u0/u1` 等槽位；
+- Collector 的 `post run` 曾通过嵌套 command list 写入 `cs-t1/t2/t3/t64/t65/t66`、`cs-u0/u1` 等槽位；
   但 parser 目前主要只把 collector 的 match/collect/post collect 槽位加入 shadow。
 - 如果某个被 `post run` 写入的槽位没有 shadow，restore 不能把 unknown 当作 null 恢复。
   否则会清掉游戏原本依赖继承的 CS 槽位。
@@ -251,7 +252,8 @@
   1. restore entry 必须区分 `known null` 与 `unknown`。
   2. 只有 known backup 才允许恢复；unknown backup 默认不恢复，不能清槽。
   3. parser 应递归预扫描 collector `post run` 的 command list touched slots，尽量把需要恢复的槽位提前纳入 shadow。
-  4. 若仍遇到 unknown，只对明确 touched 且必须恢复的槽位做窄 fallback，避免回到全局 `CSGet*`。
+- 2026-05-03：废弃 CS 自动恢复作为默认方案。NTMI Core HLSL ABI 改为私有高位槽位：
+  `cs-t64/t65/t66/t67/t68` 与 `cs-u6/u7`。Collector post run 结束后显式清空这些槽位。
 
 `dynamic_prev` 实施记录：
 
@@ -284,7 +286,7 @@
 3. 修 dynamic resource 冷路径。
 4. 构建并复测 static-only / dynamic-disabled 场景。
 5. 修 draw auto restore 作用域。
-6. 构建并复测 `auto_restore_touched_slots = 0/1`。
+6. 构建并复测 `auto_restore_draw_slots = 0/1`。
 7. 修 Collector CS restore 使用 shadow 而非 `CSGet*`。
 8. 构建并复测完整 bohe ini。
 

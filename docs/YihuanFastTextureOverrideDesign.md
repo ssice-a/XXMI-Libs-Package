@@ -74,8 +74,9 @@ checktextureoverride = ib
   `dynamic_slots` + `match = ..., dynamic, Resource` 的同帧动态输出映射，
   以及 `dynamic_prev_of` + `match = vs, dynamic_prev, Resource` 的上一帧
   position 动态映射。
-- `[FastTextureOverride] auto_restore_touched_slots = 1` 可显式开启 touched slot
+- `[FastTextureOverride] auto_restore_draw_slots = 1` 可显式开启 draw touched slot
   自动恢复；关闭时 frame analysis 会看到替换后的槽位，便于调试。
+- `auto_restore_dispatch_slots` 默认关闭。Collector post run 使用私有高位 CS 槽位并显式清空。
 
 ## checktextureoverride 的作用
 
@@ -340,26 +341,27 @@ starts =
 
 ```ini
 [FastTextureOverride]
-auto_restore_touched_slots = 0
+auto_restore_draw_slots = 0
+; auto_restore_dispatch_slots = 0
 ```
 
 语义固定为：
 
 - 默认值为 `0`，保持当前行为。
 - 开启后，只在 fast `TextureOverride` 已经命中的 draw 上生效；非候选 draw 没有额外成本。
-- `match` 实际写入 VB/VS/PS 槽位前保存该槽位的原始绑定。
+- `match` 实际写入 IB/VB/VS/PS 槽位前保存该槽位的原始绑定。
 - 原 draw 或 `handling = skip` 后继续执行 fast TextureOverride post command list。
 - post command list 执行完后自动恢复 touched slots，然后再进入 ShaderOverride post。
 - 当前 touched slots 来自 fast TextureOverride 范围内实际写入的 `IB`、`VB`、`VS SRV`、`PS SRV` 槽位，包括 `match = vb/vs/ps, hash|dynamic, Resource` 和显式 `ib = ...` / `vb0 = ...` / `vs-tN = ...` / `ps-tN = ...`。不保存全管线状态，也不恢复未写入槽位。
-- 同一个开关也作用于 Collector 的 `post run`：post command list 写入的 `CS SRV`、`CS UAV`、`CS CB` touched slots 会在 post run 结束后恢复。恢复的是槽位绑定状态，不回滚 CustomShader 写入的资源内容。
+- `auto_restore_dispatch_slots` 是独立开关，默认严格关闭。Collector/dispatch 不再跟随 draw 自动恢复。
 - 自动恢复只作为调试/兼容开关，不作为默认热路径。
 
 因此：
 
 - `match = ps, hash, ResourceX` 命中后，在默认模式下槽位保持为 `ResourceX`，直到游戏或 ini 后续改写它。
-- 开启 `auto_restore_touched_slots = 1` 后，槽位只在当前 fast override 的 pre/draw/post 范围内保持替换，post 结束后恢复。
+- 开启 `auto_restore_draw_slots = 1` 后，槽位只在当前 fast override 的 pre/draw/post 范围内保持替换，post 结束后恢复。
 - fast path 会为被 `match` 改写的 VB/VS/PS 槽位保留逻辑原始 hash。也就是说，即使槽位当前真实资源已经是 `ResourceX`，后续命中的 fast `TextureOverride` 仍可用原游戏 hash 再次找到该槽位，直到游戏原生 `Set*` 调用重新绑定该槽位并刷新逻辑 hash。
-- Collector post run 若需要临时绑定 `cs-t*`、`cs-u*`、`cs-cb*`，建议开启 `auto_restore_touched_slots = 1`，否则这些 CS 槽位会像普通 3Dmigoto command list 一样继续留在上下文里，可能污染原游戏后续 dispatch。
+- Collector post run 若需要临时绑定 `cs-t*`、`cs-u*`、`cs-cb*`，应优先使用 Core 私有高位 CS 槽位并在 command list 末尾显式 `null` 清空。`auto_restore_dispatch_slots` 默认关闭，避免对继承的游戏 CS 状态执行不可靠恢复。
 - 若只想跳过原 draw，应使用 `handling = skip`。
 - CustomShader 的 SRV/UAV 冲突保护仍可以在内部临时 null 并恢复，因为这是 D3D11 正确性保护，不是 TextureOverride 槽位语义恢复。
 
@@ -454,7 +456,7 @@ OP_RESTORE_TOUCHED_STATE
 3. Static match command（已完成）
    - 解析重复 `match = vb/vs/ps, hash, Resource` 为有序 CommandList 操作。
    - 同一 command list 执行期间维护原始槽位 hash 快照，支持 `match/draw/match/draw`。
-   - 命中后立即绑定到当前实际槽位；是否恢复由 `auto_restore_touched_slots` 控制。
+   - 命中后立即绑定到当前实际槽位；是否恢复由 `auto_restore_draw_slots` 控制。
    - 同一 hash 出现在多个配置槽位时，当前策略是全部替换。
 
 4. Dynamic match rule（已完成当前帧 resource pointer 映射）
@@ -472,7 +474,8 @@ OP_RESTORE_TOUCHED_STATE
    - `run = CommandList` 在加载期展开；不回退通用解释器。
 
 6. Optional touched-slot auto restore（已完成）
-   - 解析 `[FastTextureOverride] auto_restore_touched_slots = 0/1`，默认关闭。
+   - 解析 `[FastTextureOverride] auto_restore_draw_slots = 0/1`，默认关闭。
+   - `auto_restore_dispatch_slots` 是独立实验开关，默认关闭；Collector 不复用 draw restore。
    - fast command 改写槽位前保存实际 touched slots，在 fast post 后恢复。
    - 只保存/恢复实际 touched slots，不保存整条 D3D11 管线。
    - 该功能是显式可选开关，不能影响 fast table 为空或 IndexCount 无候选的路径。
@@ -926,7 +929,7 @@ drawindexed = auto
 - dynamic mapping 在 build 成功后、`post run` 前提交；这样可以先保存原游戏 `cs-u*` resource pointer，再让 `post run` 自由改写 CS 槽位。
 - `dynamic_prev_of` 依赖每个 collector group 的 current/prev dynamic slot；如果同屏数超过 `dynamic_slots` 导致 slot 被覆盖，previous position 会退化为错误的上一实例。
 - post skin 内部 dispatch 必须暂停 collector，避免递归收集自身。
-- post skin 修改的 CS 状态必须最小保存/恢复，只恢复实际 touched slots；当前实现受 `[FastTextureOverride] auto_restore_touched_slots` 控制，覆盖 Collector post run 中实际写入的 `cs-t/cs-u/cs-cb`。
+- post skin 修改的 CS 状态不走默认自动恢复；NTMI Core 使用 `cs-t64/t65/t66/t67/t68` 与 `cs-u6/u7` 私有高位槽位，并在 post run 末尾显式 `null` 清空。`auto_restore_dispatch_slots` 仅保留给实验/调试。
 - PackPalette / BorrowF33 前必须处理 SRV/UAV 同 resource 读写冲突。
 - 未完成 group 在帧末清理，避免跨帧混入。
 
@@ -951,12 +954,11 @@ Core 固定 ABI：
 ```ini
 cs-t64 = 当前 Collector build 出来的全局骨骼池
 cs-t65 = 当前部件 palette
-cs-t66 = 当前角色 meta
-cs-t1  = 当前部件 blend
-cs-t2  = 当前部件 frame/normal 输入
-cs-t3  = 当前部件 position 输入
-cs-u0  = 当前部件 normal/frame 输出
-cs-u1  = 当前部件 position 输出
+cs-t66 = 当前部件 blend
+cs-t67 = 当前部件 frame/normal 输入
+cs-t68 = 当前部件 position 输入
+cs-u6  = 当前部件 normal/frame 输出
+cs-u7  = 当前部件 position 输出
 
 $\NTMIv1\local_t0_rows = local_bone_count * 3
 $\NTMIv1\vertex_count = vertex_count

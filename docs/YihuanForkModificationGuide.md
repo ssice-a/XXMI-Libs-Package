@@ -83,7 +83,8 @@ match = vs, dynamic_prev, ResourcePart_4c512c5c_62346_52407_part00_RuntimePrevSk
 match_vb_slots = 0
 match_vs_slots = 3-8
 match_ps_slots = 0-8,18-24
-auto_restore_touched_slots = 1
+auto_restore_draw_slots = 1
+; auto_restore_dispatch_slots = 0
 ```
 
 建议：
@@ -94,11 +95,16 @@ auto_restore_touched_slots = 1
 
 ### 自动恢复 touched slots
 
-`auto_restore_touched_slots = 1` 会在 fast TextureOverride 或 Collector post run 的作用域结束后，
-恢复本次确实触碰过的槽位。
+`auto_restore_draw_slots = 1` 会在 fast TextureOverride draw 作用域结束后，恢复本次确实触碰过的
+IB/VB/VS/PS 槽位。
 
-它解决的问题是：异环很多连续 draw/dispatch 会继承前一个状态，如果我们改了 IB/VB/VS/CS 槽位而不恢复，
+它解决的问题是：异环很多连续 draw 会继承前一个状态，如果我们改了 IB/VB/VS/PS 槽位而不恢复，
 后续原游戏 draw 可能消失或错绑。
+
+`auto_restore_dispatch_slots` 已严格默认关闭，且不建议开启。Collector post run 使用 NTMI Core 私有
+CS 高位槽位，并在命令末尾显式 `null` 清理；不要依赖自动恢复继承的原游戏 CS 状态。
+
+旧键 `auto_restore_touched_slots` 已废弃并被忽略。
 
 注意：
 
@@ -127,7 +133,7 @@ match_cs_u0_hash = 4c1f57af
 match_cs_u1_hash = 689792de
 collect = write, cs-t0, cs-cb0[1]
 if cs-cb0[1] == 12675 && cs-cb0[2] == 14431
-  post collect = build, ResourceRuntimeGlobalT0
+  post collect = build, Resource\NTMIv1\RuntimeGlobalT0
   map = cs-u1:ResourcePart_4c512c5c_52407_0_part00_RuntimeSkinnedPosition, cs-u1:ResourcePart_4c512c5c_52407_0_part00_RuntimeSkinnedPositionVB, cs-u0:ResourcePart_4c512c5c_52407_0_part00_RuntimeSkinnedNormal
   map = cs-u1:ResourcePart_4c512c5c_62346_52407_part00_RuntimeSkinnedPosition, cs-u1:ResourcePart_4c512c5c_62346_52407_part00_RuntimeSkinnedPositionVB, cs-u0:ResourcePart_4c512c5c_62346_52407_part00_RuntimeSkinnedNormal
   post run = CommandList_SkinParts_4c512c5c
@@ -143,6 +149,9 @@ endif
 - `post collect = build`：原游戏当前 dispatch 执行完后，按 key 从小到大把当前 group 的 `cs-t0` 拼成全局骨骼池。
 - `map = ...`：每个子部件一条，显式声明原游戏输出槽位到动态输出 Resource 的映射。
 - `post run`：运行角色后处理 CommandList，通常调用 NTMI Core 里的通用蒙皮 HLSL。
+
+全局骨骼池推荐放在 Core 命名空间中，例如 `Resource\NTMIv1\RuntimeGlobalT0`。它是临时 scratch buffer，
+多个角色、多个 mod 可以共享同一份；Collector build 后必须立刻 post skin，把结果写入各自的动态输出资源。
 
 旧写法 `post collect = build, Atlas, cs-uN:Resource...` 仍兼容，但不推荐。推荐把 build 和 map 分开，
 这样每个子部件一条 `map`，工具生成和人工检查都更清楚。
@@ -235,6 +244,7 @@ Core 只放通用数据和通用 HLSL，不放角色/游戏特定 collector。
 推荐分工：
 
 - `Core\NTMI\NTMI-Skinning.ini`
+  - 共享 scratch 资源 `ResourceRuntimeGlobalT0`
   - 通用 `CommandList\NTMIv1\SkinFromBoundSlots`
   - 通用 custom shader 绑定约定
 - `Mods\<mod>\*-Data.ini`
@@ -249,13 +259,13 @@ Core 只放通用数据和通用 HLSL，不放角色/游戏特定 collector。
 当前通用 HLSL 约定：
 
 ```text
-cs-t64 = Collector build 出来的全局骨骼池
+cs-t64 = Resource\NTMIv1\RuntimeGlobalT0，Collector build 出来的全局骨骼池
 cs-t65 = 当前 part 的 palette
-cs-t1  = blend/index 输入
-cs-t2  = frame/normal 输入
-cs-t3  = position 输入
-cs-u0  = normal/frame 输出 UAV
-cs-u1  = position 输出 UAV
+cs-t66 = blend/index 输入
+cs-t67 = frame/normal 输入
+cs-t68 = position 输入
+cs-u6  = normal/frame 输出 UAV
+cs-u7  = position 输出 UAV
 $\NTMIv1\vertex_count = 自己导出的顶点数
 ```
 
@@ -305,7 +315,8 @@ $\NTMIv1\vertex_count = 自己导出的顶点数
 - 关闭不需要的 hunting、FrameAnalysis、日志和 texture update tracking。
 - `match_ps_slots` 范围越大，PS 智能匹配越贵；确定槽位时优先显式 `ps-tN = Resource`。
 - Collector 只 shadow 关心的 CS CB 槽位，不做 GPU readback；缺 shadow 时跳过。
-- `auto_restore_touched_slots` 只应在需要防止状态污染时开启。
+- `auto_restore_draw_slots` 只应在需要防止 draw 状态污染时开启。
+- `auto_restore_dispatch_slots` 默认关闭。NTMI/Collector 的 CS 槽位请使用高位私有槽位并显式清空。
 - `post run` 中不要写多余的槽位；写了就可能触发 restore 和额外状态同步。
 - 全局骨骼池只作为临时工作资源：build 后立刻 post skin 并保存动态输出，不应依赖它跨 draw 保留语义。
 
@@ -334,4 +345,3 @@ shader hash 更新后很容易全部失效；IB hash + `match_first_index` / `ma
 ### `post collect = build` 后面还能继续写旧的映射参数吗？
 
 源码仍兼容，但推荐改成多条 `map = ...`。旧写法过长，不利于工具生成和人工排错。
-
