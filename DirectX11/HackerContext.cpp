@@ -3980,6 +3980,7 @@ STDMETHODIMP_(void) HackerContext::SetShader(THIS_
 	ID3D11Shader **currentShaderHandle)
 {
 	ID3D11Shader *repl_shader = pShader;
+	ID3D11Shader *reloaded_shader = NULL;
 
 	// Always update the current shader handle no matter what so we can
 	// reliably check if a shader of a given type is bound and for certain
@@ -4017,9 +4018,18 @@ STDMETHODIMP_(void) HackerContext::SetShader(THIS_
 
 		// If the shader has been live reloaded from ShaderFixes, use the new one
 		// No longer conditional on G->hunting now that hunting may be soft enabled via key binding
-		ShaderReloadMap::iterator it = lookup_reloaded_shader(pShader);
-		if (it != G->mReloadedShaders.end() && it->second.replacement != NULL) {
-			LogDebug("  shader replaced by: %p\n", it->second.replacement);
+		EnterCriticalSectionPretty(&G->mCriticalSection);
+		{
+			ShaderReloadMap::iterator it = lookup_reloaded_shader(pShader);
+			if (it != G->mReloadedShaders.end() && it->second.replacement != NULL) {
+				reloaded_shader = (ID3D11Shader*)it->second.replacement;
+				reloaded_shader->AddRef();
+			}
+		}
+		LeaveCriticalSection(&G->mCriticalSection);
+
+		if (reloaded_shader != NULL) {
+			LogDebug("  shader replaced by: %p\n", reloaded_shader);
 
 			// It might make sense to Release() the original shader, to recover memory on GPU
 			//   -Bo3b
@@ -4030,7 +4040,7 @@ STDMETHODIMP_(void) HackerContext::SetShader(THIS_
 			// If we did want to do better here we could return a wrapper object when the game
 			// creates the original shader, and manage original/replaced/reverted/etc from there.
 			//   -DSS
-			repl_shader = (ID3D11Shader*)it->second.replacement;
+			repl_shader = reloaded_shader;
 		}
 
 		if (G->hunting == HUNTING_MODE_ENABLED) {
@@ -4049,6 +4059,8 @@ STDMETHODIMP_(void) HackerContext::SetShader(THIS_
 
 	// Call through to original XXSetShader, but pShader may have been replaced.
 	(mOrigContext1->*OrigSetShader)(repl_shader, ppClassInstances, NumClassInstances);
+	if (reloaded_shader)
+		reloaded_shader->Release();
 }
 
 STDMETHODIMP_(void) HackerContext::CSSetShader(THIS_
