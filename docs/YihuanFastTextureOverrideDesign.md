@@ -989,3 +989,58 @@ run = CommandList\NTMIv1\SkinFromBoundSlots
 1. 可选 fast action stream。
    - 当前命中后仍复用现有 CommandList 解释器。
    - 后续可以把 `match`、固定槽位绑定、draw、post run 等白名单 op 编译成更薄的 action stream。
+## Draw 侧触发 Collector 的最终方案
+
+异环中不能长期依赖“某个 dispatch 是本轮最后一次蒙皮”这个假设。相同角色在不同视角、同屏多实例、残影/交互状态下，CS dispatch 顺序可能变化；如果在 dispatch 端立即 build + post run，容易把错误阶段的骨骼发给当前 draw。
+
+新的执行边界是：
+
+```text
+Dispatch:
+  match_cs_*_hash
+  collect = write, cs-t0, cs-cb0[n]
+  snapshot map source resource pointers
+
+DrawIndexed:
+  Fast TextureOverride hit
+  collector = CollectorXXX, vb0
+  use current draw vb0 resource pointer to find collector group
+  build RuntimeGlobalT0
+  commit dynamic mappings
+  run skin command list
+  bind dynamic/dynamic_prev resources
+  draw replacement
+```
+
+推荐 ini：
+
+```ini
+[CollectorSkinPart_4c512c5c]
+group = cs-u1
+match_cs_t0_hash = bed2036c
+match_cs_u0_hash = 4c1f57af
+match_cs_u1_hash = 689792de
+collect = write, cs-t0, cs-cb0[1]
+build = Resource\NTMIv1\RuntimeGlobalT0
+map = cs-u1:ResourcePart_4c512c5c_52407_0_part00_RuntimeSkinnedPosition, cs-u1:ResourcePart_4c512c5c_52407_0_part00_RuntimeSkinnedPositionVB, cs-u0:ResourcePart_4c512c5c_52407_0_part00_RuntimeSkinnedNormal
+run = CommandList_SkinParts_4c512c5c
+
+[TextureOverride_IB_4c512c5c_52407_0]
+hash = 4c512c5c
+match_first_index = 0
+match_index_count = 52407
+handling = skip
+collector = CollectorSkinPart_4c512c5c, vb0
+ib = ResourcePart_4c512c5c_52407_0_part00_IB
+match = vb, dynamic, ResourcePart_4c512c5c_52407_0_part00_RuntimeSkinnedPositionVB
+match = vs, dynamic_prev, ResourcePart_4c512c5c_52407_0_part00_RuntimePrevSkinnedPosition
+drawindexed = 45321,0,0
+```
+
+`collector = CollectorXXX, vb0` 的 `vb0` 是当前 draw 的原始游戏 VB resource pointer。它必须和 CS 阶段 `group = cs-u1` 收集到的输出资源属于同一个底层 resource，这样 draw 才能找到对应的骨骼组。
+
+`map = ...` 的源资源不会在 draw 时重新读取当前 CS 槽位，而是在 collect 命中时快照。这样 post run 之前即使游戏已经执行了别的 dispatch，dynamic mapping 也不会被新的 CS 槽位污染。
+
+失败策略是严格报错，不做原 draw fallback。`Collector finalize failed` 表示 ini 的 collector 条件、group、map、build 或 draw source 不一致；此时应该修配置，而不是让引擎静默画回原模型。
+
+旧的 `if/post collect/post run` 仍可用于 dispatch 顺序稳定的场景，但不再推荐作为异环角色主路径。

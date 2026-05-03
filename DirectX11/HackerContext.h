@@ -442,17 +442,22 @@ private:
 			unsigned *last_seen_frame = NULL);
 	bool AllocateCollectorDynamicSlots(CollectorRule *collector, ID3D11Resource *group_resource,
 			UINT *current_slot, UINT *prev_slot, bool *has_prev);
-	void CommitCollectorDynamicMappings(CollectorRule *collector, UINT current_slot,
-			UINT prev_slot, bool has_prev);
+	bool CommitCollectorDynamicMappings(CollectorRule *collector, ID3D11Resource *group_resource,
+			UINT current_slot, UINT prev_slot, bool has_prev);
 	void MarkCollectorDynamicSlotInitialized(CollectorRule *collector, ID3D11Resource *group_resource);
 	void TrackCollectorCSShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews);
 	void TrackCollectorCSUnorderedAccessViews(UINT StartSlot, UINT NumUAVs, ID3D11UnorderedAccessView *const *ppUnorderedAccessViews);
 	void TrackCollectorCSConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers);
+	void AdvanceCollectorFrame(CollectorRule *collector);
+	CollectorRule *FindCollectorRule(const std::wstring &collector_section);
+	bool ResolveCollectorDrawSource(wchar_t stage, UINT slot, ID3D11Resource **resource);
 	bool ResolveCollectorResource(const CollectorCSSlot &slot, ID3D11Resource **resource, uint32_t *hash, bool need_hash);
 	bool ReadCollectorCBValue(const CollectorCBValue &source, uint32_t *value);
 	void ProcessCollectorsBeforeDispatch(DispatchContext *context);
 	void ProcessCollectorsAfterDispatch(DispatchContext *context);
 	bool BuildCollectorBoneAtlas(CollectorRule *collector, ID3D11Resource *group_resource);
+	bool FinalizeCollectorGroup(CollectorRule *collector, ID3D11Resource *group_resource,
+			DrawCallInfo *call_info, bool strict, const wchar_t *ini_line);
 	bool BeforeDispatch(DispatchContext *context);
 	void AfterDispatch(DispatchContext *context);
 	template <class ID3D11Shader,
@@ -556,6 +561,9 @@ public:
 			uint32_t match_hash,
 			ResourceCopyOperation *operation, CommandListState *state,
 			const wchar_t *ini_line);
+	bool FinalizeCollectorForDraw(const std::wstring &collector_section,
+			wchar_t source_stage, UINT source_slot,
+			CommandListState *state, const wchar_t *ini_line);
 
 	// These are the shaders the game has set, which may be different from
 	// the ones we have bound to the pipeline:

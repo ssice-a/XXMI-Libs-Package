@@ -291,3 +291,25 @@
 8. 构建并复测完整 bohe ini。
 
 每一步只改一个回归源，避免多个优化混在一起导致无法判断收益。
+## 2026-05-03 Correctness Update：Collector Finalize 移到 Draw
+
+性能优化后的下一处正确性问题来自 dispatch 顺序假设。异环在不同视角、残影、交互动作和同屏多实例下，角色蒙皮 CS 的顺序并不稳定；继续依赖 `if cs-cb0[...]` 在 dispatch 端立即 `post run`，会出现“收集到了骨骼，但发给了错误 draw”的问题。
+
+新的热路径设计：
+
+- Dispatch 只做轻量 collect，不运行蒙皮 command list。
+- collect 命中时快照 `map = cs-u*:Resource...` 里的源 resource pointer。
+- DrawIndexed fast TextureOverride 命中后，通过 `collector = CollectorXXX, vb0` 用当前 draw 的真实 VB resource pointer 找 group。
+- 找到 group 后再 build 全局骨骼池、提交 dynamic mapping、执行 skin command list。
+
+这不会回滚前面已经确认的性能优化：
+
+- `collector = ..., vb0` 会把对应 VB 槽位加入轻量 shadow 跟踪，不需要全局 `IAGetVertexBuffers` 扫描。
+- draw source 缺失时只在命中该 command 时窄 fallback 查询一次，不回到每 draw 查询。
+- CS 自动恢复仍默认关闭，NTMI Core 继续使用高位私有 CS 槽位并显式清空。
+
+失败策略：
+
+- 不做 fallback 原 draw。
+- 失败时按 overlay warning / log 风格输出 `Collector finalize failed`，包含 collector section、group resource 和 command 行。
+- 这样可以暴露错误配置，避免“看起来没崩但骨骼/动态槽位其实错了”的隐性问题。

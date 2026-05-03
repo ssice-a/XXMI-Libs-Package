@@ -721,6 +721,20 @@ public:
 	void run(CommandListState*) override;
 };
 
+class CollectorFinalizeOperation : public CommandListCommand {
+public:
+	std::wstring collector_section;
+	wchar_t source_stage;
+	UINT source_slot;
+
+	CollectorFinalizeOperation() :
+		source_stage(L'\0'),
+		source_slot(0)
+	{}
+
+	void run(CommandListState*) override;
+};
+
 class ResourceStagingOperation : public ResourceCopyOperation {
 public:
 	bool staging;
@@ -1268,6 +1282,9 @@ bool ParseCommandListVariableAssignment(const wchar_t *section,
 		CommandList *command_list, CommandList *pre_command_list, CommandList *post_command_list,
 		const wstring *ini_namespace);
 bool ParseCommandListFastTextureMatchCommand(const wchar_t *section,
+		const wchar_t *key, wstring *val, CommandList *command_list,
+		const wstring *ini_namespace);
+bool ParseCommandListCollectorCommand(const wchar_t *section,
 		const wchar_t *key, wstring *val, CommandList *command_list,
 		const wstring *ini_namespace);
 bool ParseCommandListResourceCopyDirective(const wchar_t *section,

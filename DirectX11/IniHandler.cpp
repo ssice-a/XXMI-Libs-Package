@@ -1933,6 +1933,9 @@ static bool ParseCommandListLine(const wchar_t *ini_section,
 	if (ParseCommandListFastTextureMatchCommand(ini_section, lhs, rhs, command_list, ini_namespace))
 		return true;
 
+	if (ParseCommandListCollectorCommand(ini_section, lhs, rhs, command_list, ini_namespace))
+		return true;
+
 	if (ParseCommandListResourceCopyDirective(ini_section, lhs, rhs, command_list, ini_namespace))
 		return true;
 
@@ -3042,6 +3045,101 @@ static void append_unique_slot(std::vector<UINT> *slots, UINT slot)
 		slots->push_back(slot);
 }
 
+static bool parse_collector_draw_source_slot(const std::wstring &token,
+		wchar_t *stage, UINT *slot)
+{
+	std::wstring source = trim_wstring(token);
+	UINT parsed_slot = 0;
+	int len = 0;
+
+	std::transform(source.begin(), source.end(), source.begin(), ::towlower);
+	if (swscanf_s(source.c_str(), L"vb%u%n", &parsed_slot, &len) == 1 &&
+			(size_t)len == source.length() &&
+			parsed_slot < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
+		*stage = L'b';
+		*slot = parsed_slot;
+		return true;
+	}
+	len = 0;
+	if (swscanf_s(source.c_str(), L"vs-t%u%n", &parsed_slot, &len) == 1 &&
+			(size_t)len == source.length() &&
+			parsed_slot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT) {
+		*stage = L'v';
+		*slot = parsed_slot;
+		return true;
+	}
+	len = 0;
+	if (swscanf_s(source.c_str(), L"ps-t%u%n", &parsed_slot, &len) == 1 &&
+			(size_t)len == source.length() &&
+			parsed_slot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT) {
+		*stage = L'p';
+		*slot = parsed_slot;
+		return true;
+	}
+
+	return false;
+}
+
+bool ParseCommandListCollectorCommand(const wchar_t *section,
+		const wchar_t *key, wstring *val, CommandList *command_list,
+		const wstring *ini_namespace)
+{
+	std::wstring token_string;
+	std::vector<std::wstring> tokens;
+	std::wstring collector_token;
+	std::wstring collector_section;
+	CollectorFinalizeOperation *operation = NULL;
+
+	if (wcscmp(key, L"collector"))
+		return false;
+
+	token_string = *val;
+	tokens = split_string(&token_string, L',');
+	if (tokens.size() != 2) {
+		IniWarningW(L"Invalid collector syntax, expected: collector = CollectorXXX, vb0\n - [%ls]\n",
+				section);
+		return true;
+	}
+
+	collector_token = trim_wstring(tokens[0]);
+	if (_wcsnicmp(collector_token.c_str(), L"Collector", 9))
+		collector_token = L"Collector" + collector_token;
+
+	collector_section = collector_token;
+	if (collector_section.find(L'\\') == std::wstring::npos &&
+			ini_namespace && !ini_namespace->empty())
+		get_namespaced_section_name_lower(&collector_token, ini_namespace, &collector_section);
+	else
+		std::transform(collector_section.begin(), collector_section.end(),
+				collector_section.begin(), ::towlower);
+
+	if (ini_sections.find(collector_section) == ini_sections.end()) {
+		IniWarningW(L"Collector section \"%ls\" was not found\n - [%ls]\n",
+				trim_wstring(tokens[0]).c_str(), section);
+		return true;
+	}
+
+	operation = new CollectorFinalizeOperation();
+	operation->collector_section = collector_section;
+	if (!parse_collector_draw_source_slot(tokens[1], &operation->source_stage,
+				&operation->source_slot)) {
+		IniWarningW(L"Invalid collector source \"%ls\"; expected vbN, vs-tN, or ps-tN\n - [%ls]\n",
+				trim_wstring(tokens[1]).c_str(), section);
+		delete operation;
+		return true;
+	}
+
+	operation->ini_line = L"[" + wstring(section) + L"] collector = " + *val;
+	command_list->commands.push_back(std::shared_ptr<CommandListCommand>(operation));
+	if (operation->source_stage == L'b')
+		append_unique_slot(&G->mFastTextureMatchVBSlots, operation->source_slot);
+	else if (operation->source_stage == L'v')
+		append_unique_slot(&G->mFastTextureMatchVSSlots, operation->source_slot);
+	else if (operation->source_stage == L'p')
+		append_unique_slot(&G->mFastTextureMatchPSSlots, operation->source_slot);
+	return true;
+}
+
 static void parse_fast_texture_slot_list(const wchar_t *key, std::vector<UINT> *slots, UINT max_slot)
 {
 	wchar_t setting[MAX_PATH];
@@ -3314,6 +3412,25 @@ static bool parse_collector_post_collect(const wchar_t *section, const std::wstr
 	return true;
 }
 
+static bool parse_collector_build(const wchar_t *section, const std::wstring &val,
+		const std::wstring *ini_namespace, CollectorRule *rule)
+{
+	std::wstring resource_token;
+	ResourceCopyTarget atlas;
+
+	resource_token = trim_wstring(val);
+	std::transform(resource_token.begin(), resource_token.end(), resource_token.begin(), ::towlower);
+	if (!atlas.ParseTarget(resource_token.c_str(), false, ini_namespace) ||
+			atlas.type != ResourceCopyTargetType::CUSTOM_RESOURCE) {
+		IniWarningW(L"Invalid collector build resource \"%ls\"\n - [%ls]\n",
+				trim_wstring(val).c_str(), section);
+		return false;
+	}
+
+	rule->atlas_resource = atlas.custom_resource;
+	return true;
+}
+
 static bool parse_collector_map(const wchar_t *section, const std::wstring &val,
 		const std::wstring *ini_namespace, CollectorRule *rule)
 {
@@ -3383,6 +3500,10 @@ static void clear_collector_rule_runtime(CollectorRule *rule)
 		for (auto &record_it : group.records) {
 			if (record_it.second.source)
 				record_it.second.source->Release();
+		}
+		for (auto &source_it : group.mapping_sources) {
+			if (source_it.second)
+				source_it.second->Release();
 		}
 		if (group.group_resource)
 			group.group_resource->Release();
@@ -3460,9 +3581,12 @@ static void ParseCollectorSections()
 				continue;
 			}
 
+			if (!key_lower.compare(L"build")) {
+				valid = parse_collector_build(id, line.second, &line.ini_namespace, &rule) && valid;
+				continue;
+			}
+
 			if (!key_lower.compare(L"map") || !key_lower.compare(L"post map")) {
-				if (!in_if)
-					IniWarningW(L"collector map outside collector if block\n - [%ls]\n", id);
 				valid = parse_collector_map(id, line.second, &line.ini_namespace, &rule) && valid;
 				continue;
 			}
@@ -3474,6 +3598,16 @@ static void ParseCollectorSections()
 				if (!ParseRunExplicitCommandList(id, L"post run", &val,
 							&rule.post_command_list, NULL, NULL, &line.ini_namespace)) {
 					IniWarningW(L"Invalid collector post run target \"%ls\"\n - [%ls]\n", line.second.c_str(), id);
+					valid = false;
+				}
+				continue;
+			}
+
+			if (!key_lower.compare(L"run")) {
+				std::wstring val = line.second;
+				if (!ParseRunExplicitCommandList(id, L"run", &val,
+							&rule.post_command_list, NULL, NULL, &line.ini_namespace)) {
+					IniWarningW(L"Invalid collector run target \"%ls\"\n - [%ls]\n", line.second.c_str(), id);
 					valid = false;
 				}
 				continue;
@@ -3491,7 +3625,7 @@ static void ParseCollectorSections()
 			valid = false;
 		}
 		if (rule.match_hashes.empty() || !rule.group_slot.type || !rule.collect_source_slot.type ||
-				!rule.atlas_resource || rule.post_conditions.empty()) {
+				!rule.atlas_resource) {
 			IniWarningW(L"Collector is incomplete and will be ignored\n - [%ls]\n", id);
 			valid = false;
 		}

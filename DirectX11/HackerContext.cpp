@@ -744,6 +744,21 @@ void FastTextureMatchOperation::run(CommandListState *state)
 	state->mHackerContext->ApplyFastTextureMatchCommand(stage, kind, hash, &operation, state, ini_line.c_str());
 }
 
+void CollectorFinalizeOperation::run(CommandListState *state)
+{
+	bool ok;
+
+	if (!state->mHackerContext)
+		return;
+
+	state->mHackerContext->FrameAnalysisLog("3DMigoto%*s %S\n",
+			state->recursion + state->extra_indent, "", ini_line.c_str());
+	ok = state->mHackerContext->FinalizeCollectorForDraw(collector_section, source_stage,
+			source_slot, state, ini_line.c_str());
+	state->mHackerContext->FrameAnalysisLog("3DMigoto%*s   collector finalize %S\n",
+			state->recursion + state->extra_indent, "", ok ? L"OK" : L"FAILED");
+}
+
 void HackerContext::SyncFastTextureTrackedBinding(ResourceCopyTarget *dst, uint32_t logical_hash,
 		ID3D11Resource *logical_resource)
 {
@@ -1978,6 +1993,10 @@ static void ClearCollectorGroup(CollectorRule *collector, ID3D11Resource *group_
 		if (record_it.second.source)
 			record_it.second.source->Release();
 	}
+	for (auto &source_it : group.mapping_sources) {
+		if (source_it.second)
+			source_it.second->Release();
+	}
 	if (group.group_resource)
 		group.group_resource->Release();
 	collector->groups.erase(group_it);
@@ -1989,10 +2008,35 @@ static void ClearCollectorGroups(CollectorRule *collector)
 		ClearCollectorGroup(collector, collector->groups.begin()->first);
 }
 
+static UINT CollectorSlotKey(const CollectorCSSlot &slot)
+{
+	return ((UINT)slot.type << 16) | slot.slot;
+}
+
+void HackerContext::AdvanceCollectorFrame(CollectorRule *collector)
+{
+	if (!collector)
+		return;
+
+	if (collector->frame_no == G->frame_no)
+		return;
+
+	ClearCollectorGroups(collector);
+	for (auto state_it = collector->dynamic_slot_states.begin();
+			state_it != collector->dynamic_slot_states.end();) {
+		if (G->frame_no - state_it->second.last_seen_frame > 120)
+			state_it = collector->dynamic_slot_states.erase(state_it);
+		else
+			++state_it;
+	}
+	collector->frame_no = G->frame_no;
+}
+
 void HackerContext::ProcessCollectorsBeforeDispatch(DispatchContext *context)
 {
 	ID3D11Resource *group_resource = NULL;
 	ID3D11Resource *source_resource = NULL;
+	ID3D11Resource *mapping_resource = NULL;
 	uint32_t hash = 0;
 	uint32_t key = 0;
 	bool matched, post_matched;
@@ -2005,17 +2049,7 @@ void HackerContext::ProcessCollectorsBeforeDispatch(DispatchContext *context)
 		if (!collector.valid)
 			continue;
 
-		if (collector.frame_no != G->frame_no) {
-			ClearCollectorGroups(&collector);
-			for (auto state_it = collector.dynamic_slot_states.begin();
-					state_it != collector.dynamic_slot_states.end();) {
-				if (G->frame_no - state_it->second.last_seen_frame > 120)
-					state_it = collector.dynamic_slot_states.erase(state_it);
-				else
-					++state_it;
-			}
-			collector.frame_no = G->frame_no;
-		}
+		AdvanceCollectorFrame(&collector);
 
 		matched = true;
 		for (auto &match : collector.match_hashes) {
@@ -2052,6 +2086,20 @@ void HackerContext::ProcessCollectorsBeforeDispatch(DispatchContext *context)
 		record.byte_width = 0;
 		source_resource->AddRef();
 		group.records[key] = record;
+		group.generation++;
+
+		for (auto &mapping : collector.dynamic_mappings) {
+			UINT mapping_key = CollectorSlotKey(mapping.source);
+
+			mapping_resource = NULL;
+			if (!ResolveCollectorResource(mapping.source, &mapping_resource, NULL, false))
+				continue;
+			auto old_mapping = group.mapping_sources.find(mapping_key);
+			if (old_mapping != group.mapping_sources.end() && old_mapping->second)
+				old_mapping->second->Release();
+			mapping_resource->AddRef();
+			group.mapping_sources[mapping_key] = mapping_resource;
+		}
 
 		if (G->analyse_frame)
 			FrameAnalysisLog("3DMigoto Collector [%S] write group=0x%p key=%u cs-%lc%u=0x%p hash=%08x\n",
@@ -2068,7 +2116,7 @@ void HackerContext::ProcessCollectorsBeforeDispatch(DispatchContext *context)
 				break;
 			}
 		}
-		if (post_matched)
+		if (!collector.post_conditions.empty() && post_matched)
 			context->collector_post_actions.emplace_back(&collector, group_resource);
 	}
 }
@@ -2239,30 +2287,270 @@ void HackerContext::MarkCollectorDynamicSlotInitialized(CollectorRule *collector
 	state_it->second.last_seen_frame = G->frame_no;
 }
 
-void HackerContext::CommitCollectorDynamicMappings(CollectorRule *collector, UINT current_slot,
-		UINT prev_slot, bool has_prev)
+bool HackerContext::CommitCollectorDynamicMappings(CollectorRule *collector, ID3D11Resource *group_resource,
+		UINT current_slot, UINT prev_slot, bool has_prev)
 {
+	std::unordered_map<ID3D11Resource*, CollectorGroup>::iterator group_it;
 	ID3D11Resource *source = NULL;
 
 	if (!collector)
-		return;
+		return false;
+	group_it = collector->groups.find(group_resource);
+	if (group_it == collector->groups.end())
+		return false;
 
 	ResetFastDynamicResourceMappingsForFrame();
 	for (auto &mapping : collector->dynamic_mappings) {
-		source = NULL;
+		UINT mapping_key = CollectorSlotKey(mapping.source);
+		auto source_it = group_it->second.mapping_sources.find(mapping_key);
+
 		if (!mapping.resource || mapping.resource->dynamic_slots <= 0 ||
 				current_slot >= (UINT)mapping.resource->dynamic_slots)
-			continue;
-		if (prev_slot >= (UINT)mapping.resource->dynamic_slots)
-			prev_slot = current_slot;
-		if (!ResolveCollectorResource(mapping.source, &source, NULL, false))
-			continue;
-		AddFastDynamicResourceMapping(source, mapping.resource, current_slot, prev_slot, has_prev);
+			return false;
+		if (source_it == group_it->second.mapping_sources.end() || !source_it->second)
+			return false;
+	}
+
+	for (auto &mapping : collector->dynamic_mappings) {
+		UINT mapping_key = CollectorSlotKey(mapping.source);
+		auto source_it = group_it->second.mapping_sources.find(mapping_key);
+		UINT mapping_prev_slot = prev_slot;
+
+		if (mapping_prev_slot >= (UINT)mapping.resource->dynamic_slots)
+			mapping_prev_slot = current_slot;
+		source = source_it->second;
+		AddFastDynamicResourceMapping(source, mapping.resource, current_slot, mapping_prev_slot, has_prev);
 		if (G->analyse_frame)
 			FrameAnalysisLog("3DMigoto Collector [%S] dynamic map cs-%lc%u=0x%p -> [%S] slot=%u prev_slot=%u\n",
 					collector->ini_section.c_str(), mapping.source.type, mapping.source.slot,
-					source, mapping.resource->name.c_str(), current_slot, prev_slot);
+					source, mapping.resource->name.c_str(), current_slot, mapping_prev_slot);
 	}
+	return true;
+}
+
+CollectorRule *HackerContext::FindCollectorRule(const std::wstring &collector_section)
+{
+	for (auto &collector : G->mCollectors) {
+		if (!_wcsicmp(collector.ini_section.c_str(), collector_section.c_str()))
+			return &collector;
+	}
+	return NULL;
+}
+
+bool HackerContext::ResolveCollectorDrawSource(wchar_t stage, UINT slot, ID3D11Resource **resource)
+{
+	FastShaderResourceBinding *srv_binding = NULL;
+	ID3D11Buffer *vb = NULL;
+	UINT stride = 0;
+	UINT offset = 0;
+
+	if (resource)
+		*resource = NULL;
+
+	if (stage == L'b') {
+		if (slot >= D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
+			return false;
+		if (!mCurrentVertexBuffersBindings[slot].buffer) {
+			mOrigContext1->IAGetVertexBuffers(slot, 1, &vb, &stride, &offset);
+			if (!vb)
+				return false;
+			mCurrentVertexBuffersBindings[slot].buffer = vb;
+			mCurrentVertexBuffersBindings[slot].stride = stride;
+			mCurrentVertexBuffersBindings[slot].offset = offset;
+			mCurrentVertexBuffersBindings[slot].hash = 0;
+			mCurrentVertexBuffersBindings[slot].hash_valid = false;
+			mCurrentVertexBuffersBindings[slot].logical_hash = 0;
+			mCurrentVertexBuffersBindings[slot].logical_hash_valid = false;
+			mCurrentVertexBuffersBindings[slot].logical_resource = NULL;
+			mCurrentVertexBuffersBindings[slot].logical_resource_valid = false;
+			vb->Release();
+		}
+		if (resource)
+			*resource = mCurrentVertexBuffersBindings[slot].buffer;
+		return true;
+	}
+
+	if (slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+		return false;
+
+	if (stage == L'v')
+		srv_binding = &mFastCurrentVSSRV[slot];
+	else if (stage == L'p')
+		srv_binding = &mFastCurrentPSSRV[slot];
+	else
+		return false;
+
+	if (srv_binding->view) {
+		if (!srv_binding->resource) {
+			srv_binding->view->GetResource(&srv_binding->resource);
+			if (!srv_binding->resource)
+				return false;
+			srv_binding->resource->Release();
+		}
+		if (resource)
+			*resource = srv_binding->resource;
+		return !!srv_binding->resource;
+	}
+
+	ID3D11ShaderResourceView *view = NULL;
+	ID3D11Resource *resolved = NULL;
+	if (stage == L'v')
+		mOrigContext1->VSGetShaderResources(slot, 1, &view);
+	else
+		mOrigContext1->PSGetShaderResources(slot, 1, &view);
+	if (!view)
+		return false;
+	view->GetResource(&resolved);
+	view->Release();
+	if (!resolved)
+		return false;
+	resolved->Release();
+	if (resource)
+		*resource = resolved;
+	return true;
+}
+
+static void LogCollectorFinalizeFailure(CollectorRule *collector, ID3D11Resource *group_resource,
+		const wchar_t *reason, const wchar_t *ini_line)
+{
+	LogInfoW(L"WARNING: Collector finalize failed: %ls\n"
+			L" - [%ls]\n"
+			L" - group=0x%p command=%ls\n",
+			reason,
+			collector ? collector->ini_section.c_str() : L"<unknown>",
+			group_resource,
+			ini_line ? ini_line : L"<runtime>");
+	if (G->gShowWarnings)
+		LogOverlayW(LOG_WARNING, L"Collector finalize failed: %ls\n"
+				L" - [%ls]\n"
+				L" - group=0x%p command=%ls\n",
+				reason,
+				collector ? collector->ini_section.c_str() : L"<unknown>",
+				group_resource,
+				ini_line ? ini_line : L"<runtime>");
+}
+
+bool HackerContext::FinalizeCollectorGroup(CollectorRule *collector, ID3D11Resource *group_resource,
+		DrawCallInfo *call_info, bool strict, const wchar_t *ini_line)
+{
+	std::unordered_map<ID3D11Resource*, CollectorGroup>::iterator group_it;
+	CollectorGroup *group = NULL;
+	FastTextureRestoreContext *old_restore_context = mFastTextureRestoreContext;
+	FastTextureRestoreContext *restore_context = NULL;
+	bool was_paused = mCollectorPaused;
+	bool old_dynamic_active = false;
+	UINT old_dynamic_slot = 0;
+	UINT dynamic_slot = 0;
+	UINT dynamic_prev_slot = 0;
+	bool dynamic_has_prev = false;
+	bool dynamic_pushed = false;
+	bool dynamic_slots_valid = true;
+	unsigned frame_no = G->frame_no ? G->frame_no : 1;
+
+	if (!collector || !collector->valid) {
+		if (strict)
+			LogCollectorFinalizeFailure(collector, group_resource, L"collector is invalid", ini_line);
+		return false;
+	}
+
+	AdvanceCollectorFrame(collector);
+	group_it = collector->groups.find(group_resource);
+	if (group_it == collector->groups.end()) {
+		// Loading screens, UI transitions and some preview passes can draw before
+		// the matching skin dispatch has collected this group for the frame. This
+		// is a normal miss, not a configuration error, so keep it quiet while
+		// preserving strict diagnostics for real finalize failures below.
+		return false;
+	}
+
+	group = &group_it->second;
+	if (group->records.empty()) {
+		if (strict)
+			LogCollectorFinalizeFailure(collector, group_resource, L"group has no collected records", ini_line);
+		return false;
+	}
+	if (!collector->atlas_resource) {
+		if (strict)
+			LogCollectorFinalizeFailure(collector, group_resource, L"collector has no build resource", ini_line);
+		return false;
+	}
+
+	if (group->finalized_frame == frame_no &&
+			group->finalized_generation == group->generation) {
+		if (G->analyse_frame)
+			FrameAnalysisLog("3DMigoto Collector [%S] draw finalize reuse group=0x%p generation=%u\n",
+					collector->ini_section.c_str(), group_resource, group->generation);
+		return true;
+	}
+
+	if (!BuildCollectorBoneAtlas(collector, group_resource)) {
+		if (strict)
+			LogCollectorFinalizeFailure(collector, group_resource, L"build failed", ini_line);
+		return false;
+	}
+
+	if (!collector->dynamic_mappings.empty()) {
+		dynamic_slots_valid = AllocateCollectorDynamicSlots(collector,
+				group_resource, &dynamic_slot, &dynamic_prev_slot, &dynamic_has_prev);
+		if (!dynamic_slots_valid ||
+				!CommitCollectorDynamicMappings(collector, group_resource,
+					dynamic_slot, dynamic_prev_slot, dynamic_has_prev)) {
+			if (strict)
+				LogCollectorFinalizeFailure(collector, group_resource, L"dynamic mapping failed", ini_line);
+			return false;
+		}
+		PushFastDynamicResourceSlot(dynamic_slot, &old_dynamic_active, &old_dynamic_slot);
+		dynamic_pushed = true;
+	}
+
+	if (G->analyse_frame)
+		FrameAnalysisLog("3DMigoto Collector [%S] draw finalize group=0x%p slot=%u prev_slot=%u generation=%u\n",
+				collector->ini_section.c_str(), group_resource,
+				dynamic_slot, dynamic_prev_slot, group->generation);
+
+	mCollectorPaused = true;
+	if (G->mFastTextureAutoRestoreDispatchSlots) {
+		restore_context = new FastTextureRestoreContext(false, true);
+		mFastTextureRestoreContext = restore_context;
+	}
+	if (!collector->post_command_list.commands.empty())
+		RunCommandList(mHackerDevice, this, &collector->post_command_list, call_info, true);
+	if (restore_context) {
+		RestoreFastTextureTouchedSlots(*restore_context);
+		if (mFastTextureRestoreContext == restore_context)
+			mFastTextureRestoreContext = old_restore_context;
+		delete restore_context;
+	}
+	if (dynamic_pushed) {
+		PopFastDynamicResourceSlot(old_dynamic_active, old_dynamic_slot);
+		MarkCollectorDynamicSlotInitialized(collector, group_resource);
+	}
+	mCollectorPaused = was_paused;
+
+	group->finalized_frame = frame_no;
+	group->finalized_generation = group->generation;
+	return true;
+}
+
+bool HackerContext::FinalizeCollectorForDraw(const std::wstring &collector_section,
+		wchar_t source_stage, UINT source_slot,
+		CommandListState *state, const wchar_t *ini_line)
+{
+	CollectorRule *collector = FindCollectorRule(collector_section);
+	ID3D11Resource *group_resource = NULL;
+
+	if (!collector) {
+		LogCollectorFinalizeFailure(NULL, NULL, L"collector section was not found", ini_line);
+		return false;
+	}
+
+	if (!ResolveCollectorDrawSource(source_stage, source_slot, &group_resource)) {
+		LogCollectorFinalizeFailure(collector, NULL, L"draw source slot was not bound", ini_line);
+		return false;
+	}
+
+	return FinalizeCollectorGroup(collector, group_resource,
+			state ? state->call_info : NULL, true, ini_line);
 }
 
 void HackerContext::ProcessCollectorsAfterDispatch(DispatchContext *context)
@@ -2271,45 +2559,8 @@ void HackerContext::ProcessCollectorsAfterDispatch(DispatchContext *context)
 		return;
 
 	for (auto &action : context->collector_post_actions) {
-		bool built = BuildCollectorBoneAtlas(action.collector, action.group_resource);
-		if (built && !action.collector->post_command_list.commands.empty()) {
-			bool was_paused = mCollectorPaused;
-			FastTextureRestoreContext *old_restore_context = mFastTextureRestoreContext;
-			FastTextureRestoreContext *restore_context = NULL;
-			bool old_dynamic_active = false;
-			UINT old_dynamic_slot = 0;
-			UINT dynamic_slot = 0;
-			UINT dynamic_prev_slot = 0;
-			bool dynamic_has_prev = false;
-			bool dynamic_slots_valid = AllocateCollectorDynamicSlots(action.collector,
-					action.group_resource, &dynamic_slot, &dynamic_prev_slot, &dynamic_has_prev);
-			if (G->analyse_frame)
-				FrameAnalysisLog("3DMigoto Collector [%S] post run slot=%u prev_slot=%u\n",
-						action.collector->ini_section.c_str(), dynamic_slot, dynamic_prev_slot);
-			mCollectorPaused = true;
-			if (!action.collector->dynamic_mappings.empty() && dynamic_slots_valid) {
-				CommitCollectorDynamicMappings(action.collector, dynamic_slot, dynamic_prev_slot,
-						dynamic_has_prev);
-				PushFastDynamicResourceSlot(dynamic_slot, &old_dynamic_active, &old_dynamic_slot);
-			}
-			if (G->mFastTextureAutoRestoreDispatchSlots) {
-				restore_context = new FastTextureRestoreContext(false, true);
-				mFastTextureRestoreContext = restore_context;
-			}
-			RunCommandList(mHackerDevice, this, &action.collector->post_command_list,
-					&context->call_info, true);
-			if (restore_context) {
-				RestoreFastTextureTouchedSlots(*restore_context);
-				if (mFastTextureRestoreContext == restore_context)
-					mFastTextureRestoreContext = old_restore_context;
-				delete restore_context;
-			}
-			if (!action.collector->dynamic_mappings.empty() && dynamic_slots_valid) {
-				PopFastDynamicResourceSlot(old_dynamic_active, old_dynamic_slot);
-				MarkCollectorDynamicSlotInitialized(action.collector, action.group_resource);
-			}
-			mCollectorPaused = was_paused;
-		}
+		FinalizeCollectorGroup(action.collector, action.group_resource,
+				&context->call_info, false, L"collector post dispatch");
 		ClearCollectorGroup(action.collector, action.group_resource);
 	}
 	context->collector_post_actions.clear();

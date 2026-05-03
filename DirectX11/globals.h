@@ -414,9 +414,16 @@ struct CollectorRecord {
 struct CollectorGroup {
 	ID3D11Resource *group_resource;
 	std::map<UINT, CollectorRecord> records;
+	std::map<UINT, ID3D11Resource*> mapping_sources;
+	unsigned generation;
+	unsigned finalized_generation;
+	unsigned finalized_frame;
 
 	CollectorGroup() :
-		group_resource(NULL)
+		group_resource(NULL),
+		generation(0),
+		finalized_generation(0),
+		finalized_frame(0)
 	{}
 };
 

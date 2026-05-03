@@ -345,3 +345,73 @@ shader hash 更新后很容易全部失效；IB hash + `match_first_index` / `ma
 ### `post collect = build` 后面还能继续写旧的映射参数吗？
 
 源码仍兼容，但推荐改成多条 `map = ...`。旧写法过长，不利于工具生成和人工排错。
+## 2026-05-03：Draw 触发 Collector Finalize
+
+这一版解决的是异环中最麻烦的一类不稳定性：同一个角色在不同视角、残影/交互状态、同屏多实例时，游戏的 CS dispatch 顺序并不总是稳定。旧的 `if cs-cb0[...] -> post collect/post run` 把“最后一次 dispatch”当成蒙皮触发点，一旦顺序变化，可能会把别的阶段的骨骼池当成当前 draw 的骨骼池，导致蒙皮错乱。
+
+新推荐语义是：
+
+```ini
+[CollectorSkinPart_4c512c5c]
+group = cs-u1
+match_cs_t0_hash = bed2036c
+match_cs_u0_hash = 4c1f57af
+match_cs_u1_hash = 689792de
+collect = write, cs-t0, cs-cb0[1]
+build = Resource\NTMIv1\RuntimeGlobalT0
+map = cs-u1:ResourcePart_4c512c5c_52407_0_part00_RuntimeSkinnedPosition, cs-u1:ResourcePart_4c512c5c_52407_0_part00_RuntimeSkinnedPositionVB, cs-u0:ResourcePart_4c512c5c_52407_0_part00_RuntimeSkinnedNormal
+run = CommandList_SkinParts_4c512c5c
+
+[TextureOverride_IB_4c512c5c_52407_0]
+hash = 4c512c5c
+match_first_index = 0
+match_index_count = 52407
+handling = skip
+collector = CollectorSkinPart_4c512c5c, vb0
+ib = ResourcePart_4c512c5c_52407_0_part00_IB
+match = vb, dynamic, ResourcePart_4c512c5c_52407_0_part00_RuntimeSkinnedPositionVB
+match = vs, dynamic_prev, ResourcePart_4c512c5c_52407_0_part00_RuntimePrevSkinnedPosition
+drawindexed = 45321,0,0
+```
+
+执行流程变为：
+
+1. CS 阶段只负责收集：按 `match_cs_*_hash` 和 `collect` 写入当前 `group` 的骨骼段。
+2. 收集时同时快照 `map = cs-u*:Resource...` 里的源 resource pointer。后续 draw 触发 finalize 时不再读取当时的 CS 槽位，避免被别的 dispatch 污染。
+3. TextureOverride 命中 draw 后，`collector = CollectorXXX, vb0` 使用当前 draw 的原始 `vb0` resource pointer 找到对应 collector group。
+4. 找到 group 后才 build `Resource\NTMIv1\RuntimeGlobalT0`，建立 dynamic mapping，并执行 `run = CommandList...` 完成蒙皮。
+5. 后续 `match = vb, dynamic, Resource...` / `match = vs, dynamic_prev, Resource...` 使用刚建立的 dynamic slot 绑定正确实例。
+
+这样三类情况都按同一条规则处理：
+
+- 同角色不同视角 dispatch 顺序变化：draw 侧用当前 draw 的真实 `vb0` 反查 group，不再依赖“哪一次 dispatch 是最后一次”。
+- 残影/交互等同 IB 不同蒙皮数据：只要输出资源不同，`group = cs-u1` 会分到不同组。
+- 多个相同角色同屏：每个实例的 `cs-u1 -> vb0` resource pointer 不同，dynamic slot 独立分配。
+
+旧写法仍兼容：
+
+```ini
+if cs-cb0[1] == 12675 && cs-cb0[2] == 14431
+  post collect = build, Resource\NTMIv1\RuntimeGlobalT0
+  post run = CommandList_SkinParts_4c512c5c
+endif
+```
+
+但对异环角色主路径不推荐继续使用。它适合 dispatch 顺序稳定、确实能可靠识别结束段的场景。
+
+失败处理采用严格报错，不做静默 fallback。也就是说：
+
+- 找不到 collector section；
+- draw 源槽位未绑定；
+- 当前 draw 的 `vb0` 找不到已收集 group；
+- BoneAtlas build 失败；
+- dynamic map 源资源不完整；
+
+都会按仓库现有 warning 风格输出 `Collector finalize failed`，并让 mod 结果显式失败。这里不自动回滚原 draw，因为静默 fallback 会掩盖 collector 条件或映射错误，反而干扰排查。
+
+注意事项：
+
+- `collector = ..., vb0` 会自动把对应 VB 槽位纳入轻量跟踪；通常不需要额外靠 `match_vb_slots = 0` 才能读取。
+- `map` 的源指针在 collect 命中时快照，因此 `map` 必须写全该 part 后续 draw 要使用的动态输出资源。
+- `build` 后的全局骨骼池仍是 scratch buffer，只保证本次 finalize/post skin 立即使用，不建议跨 draw 保存语义。
+- 若游戏复用同一个 `cs-u1/vb0` resource pointer 表示多个不同实例，这一设计仍会把它们视为同一 group；这是资源指针分组的边界。
