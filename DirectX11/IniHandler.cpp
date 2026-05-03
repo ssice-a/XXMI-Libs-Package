@@ -5487,6 +5487,11 @@ void ReloadConfig(HackerDevice *device)
 	// Reset the counters on the global parameter save area:
 	OverrideSave.Reset(device);
 
+	if (mHackerContext) {
+		LogInfo("  Resetting runtime context state for config reload\n");
+		mHackerContext->ResetRuntimeStateForConfigReload();
+	}
+
 	LoadConfigFile();
 
 	setlocale(LC_CTYPE, "en_US.UTF-8");

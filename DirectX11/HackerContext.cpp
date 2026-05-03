@@ -120,6 +120,29 @@ HackerDevice* HackerContext::GetHackerDevice()
 	return mHackerDevice;
 }
 
+void HackerContext::ResetRuntimeStateForConfigReload()
+{
+	memset(mCurrentVertexBuffers, 0, sizeof(mCurrentVertexBuffers));
+	mCurrentIndexBuffer = 0;
+	memset(mCurrentVertexBuffersBindings, 0, sizeof(mCurrentVertexBuffersBindings));
+	memset(&mCurrentIndexBufferBinding, 0, sizeof(mCurrentIndexBufferBinding));
+	memset(mFastCurrentVSSRV, 0, sizeof(mFastCurrentVSSRV));
+	memset(mFastCurrentPSSRV, 0, sizeof(mFastCurrentPSSRV));
+	memset(mCollectorCurrentCSSRV, 0, sizeof(mCollectorCurrentCSSRV));
+	memset(mCollectorCurrentCSUAV, 0, sizeof(mCollectorCurrentCSUAV));
+	memset(mCollectorCurrentCSCB, 0, sizeof(mCollectorCurrentCSCB));
+	mCollectorPaused = false;
+	mFastDynamicResourceSlotActive = false;
+	mFastDynamicResourceSlot = 0;
+	mFastTextureRestoreContext = NULL;
+	mFastDynamicResourceMappingFrameNo = 0;
+	ClearFastDynamicResourceMappings();
+	mCurrentRenderTargets.clear();
+	mCurrentDepthTarget = NULL;
+	mCurrentPSUAVStartSlot = 0;
+	mCurrentPSNumUAVs = 0;
+}
+
 // Returns the "real" DirectX object. Note that if hooking is enabled calls
 // through this object will go back into 3DMigoto, which would then subject
 // them to extra logging and any processing 3DMigoto applies, which may be
